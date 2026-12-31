@@ -1,0 +1,18 @@
+{
+  "name": "opencode-config",
+  "version": "0.1.0",
+  "description": "Edit OpenCode settings that have no built-in menu from the TUI.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "./tui": "./src/tui.tsx"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "peerDependencies": {
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  }
+}
