@@ -4,7 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { createMemo, createSignal, For, Show } from "solid-js"
 import { agentModel, setAgentModel } from "./agents-config.ts"
-import { parseBuffer, parseCount, readSetting, SETTINGS, writeSetting, type Setting } from "./fields.ts"
+import { parseBuffer, parseCount, readSetting, SETTINGS, writeSetting } from "./fields.ts"
 import {
   entryFor,
   inferFields,
@@ -19,15 +19,16 @@ import {
   type RecordField,
   type ValueField,
 } from "./plugin-options.ts"
-import { EFFECTS, legacyRuleCount, readRules, writeRules, type Rule } from "./permissions-config.ts"
-import { hiddenModels, setModelDisabled, type Visibility } from "./models-config.ts"
+import { EFFECTS, readRules, writeRules, type Rule } from "./permissions-config.ts"
+import { hiddenModels, setModelDisabled } from "./models-config.ts"
+import { converts, load, save as saveFile, type Loaded } from "./config-file.ts"
 import { ConfigWriteError, getPath, listBackups, parse, restoreBackup, updateJsonFile, type Backup } from "./safe-write.ts"
+import { toV2 } from "./v1-to-v2.ts"
 
 type Kind = "model" | "agent" | "choice" | "toggle" | "text" | "count" | "buffer" | "list"
 type Option = { value: string; title: string; description?: string }
 /**
- * `agent` fields are agent models, read from V1 or V2 and written as V2 `agents.<agent>.model`. Other fields use
- * `setting` for their V1 names, or just `keys`.
+ * `agent` fields are agent models at `agents.<agent>.model`. Other fields are the value at `keys`.
  */
 type Field = {
   id: string
@@ -35,7 +36,6 @@ type Field = {
   keys: string[]
   kind: Kind
   agent?: string
-  setting?: Setting
   options?: Option[]
   /** Shown when editing, e.g. the default. */
   hint?: string
@@ -45,10 +45,12 @@ type Tab =
   | { id: string; label: string; kind: "models" | "permissions" | "plugins" | "restore" }
 type FieldAction = { field: Field; reset: boolean }
 /** `index` is the position in the full rule list; `rules` is the list the dialog showed. */
-type RuleAction = { op: "edit" | "action" | "add" | "remove" | "effect" | "up" | "down"; index: number; rules: Rule[] }
+type RuleAction = { op: "edit" | "action" | "add" | "remove" | "effect" | "up" | "down"; index: number; rules: Rule[]; loaded: Loaded }
+/** A model toggle that has to leave the dialog, to confirm converting the file first. */
+type ModelAction = { model: string }
 type RestoreAction = { restore: Backup }
 type PluginAction = { plugin: { index: number; spec: string } }
-type ConfigAction = FieldAction | RuleAction | RestoreAction | PluginAction
+type ConfigAction = FieldAction | RuleAction | RestoreAction | PluginAction | ModelAction
 /** Where the effective value comes from. Only values from the global file, or unset ones, are editable here. */
 type Source = { label: string; editable: boolean }
 type Entry = { type?: string; path?: string; info?: unknown }
@@ -87,13 +89,12 @@ function normalize(value: unknown): string | undefined {
   return String(value)
 }
 
-const settingOf = (field: Field): Setting => field.setting ?? { keys: field.keys }
 const readField = (info: unknown, field: Field) =>
-  field.agent ? agentModel(info, field.agent) : readSetting(info, settingOf(field))
+  field.agent ? agentModel(info, field.agent) : readSetting(info, field)
 const writeField = (data: Record<string, unknown>, field: Field, value: unknown) =>
   field.agent
     ? setAgentModel(data, field.agent, value === undefined ? undefined : String(value))
-    : writeSetting(data, settingOf(field), value)
+    : writeSetting(data, field, value)
 
 /** Whether a value has the shape this editor writes. Others, like per-server `lsp` settings, are left to the file. */
 function editable(field: Field, value: unknown) {
@@ -216,7 +217,7 @@ export default Plugin.define({
             id: "share",
             label: "Share",
             keys: SETTINGS.share.keys,
-            setting: SETTINGS.share,
+           
             kind: "choice",
             options: [
               { value: "manual", title: "Manual", description: "Share when asked" },
@@ -228,7 +229,7 @@ export default Plugin.define({
             id: "update",
             label: "Updates",
             keys: SETTINGS.update.keys,
-            setting: SETTINGS.update,
+           
             kind: "choice",
             options: [
               { value: "disable", title: "Disable", description: "Do not check for updates" },
@@ -236,7 +237,7 @@ export default Plugin.define({
               { value: "auto", title: "Auto", description: "Install updates automatically" },
             ],
           },
-          { id: "snapshots", label: "Snapshots", keys: SETTINGS.snapshots.keys, setting: SETTINGS.snapshots, kind: "toggle", hint: "Used for undo and revert" },
+          { id: "snapshots", label: "Snapshots", keys: SETTINGS.snapshots.keys, kind: "toggle", hint: "Used for undo and revert" },
           { id: "automations", label: "Automations", keys: SETTINGS.automations.keys, kind: "toggle", hint: "Timers, schedules and MCP push events. Default: on" },
           { id: "shell", label: "Shell", keys: SETTINGS.shell.keys, kind: "text", hint: "Shell for the terminal and shell tool. Leave blank for the default." },
           { id: "lsp", label: "Language servers", keys: SETTINGS.lsp.keys, kind: "toggle", hint: "Built-in language servers" },
@@ -259,7 +260,7 @@ export default Plugin.define({
             id: "compaction.buffer",
             label: "Buffer",
             keys: SETTINGS.compactionBuffer.keys,
-            setting: SETTINGS.compactionBuffer,
+           
             kind: "buffer",
             hint: 'Room kept free before compacting: a share like "20%" (compact at 80% full) or a token count. Blank for the default.',
           },
@@ -267,7 +268,7 @@ export default Plugin.define({
             id: "compaction.keep",
             label: "Keep recent tokens",
             keys: SETTINGS.compactionKeep.keys,
-            setting: SETTINGS.compactionKeep,
+           
             kind: "count",
             hint: "Recent tokens kept verbatim after compacting. Blank for the default.",
           },
@@ -279,7 +280,7 @@ export default Plugin.define({
         kind: "fields",
         fields: () => [
           { id: "instructions", label: "Instructions", keys: SETTINGS.instructions.keys, kind: "list", hint: "Paths or URLs with instructions" },
-          { id: "skills", label: "Skills", keys: SETTINGS.skills.keys, setting: SETTINGS.skills, kind: "list", hint: "Paths or URLs to discover skills from" },
+          { id: "skills", label: "Skills", keys: SETTINGS.skills.keys, kind: "list", hint: "Paths or URLs to discover skills from" },
         ],
       },
       { id: "permissions", label: "Permissions", kind: "permissions" },
@@ -304,18 +305,16 @@ export default Plugin.define({
     }
 
     async function save(field: Field, value: unknown): Promise<boolean> {
-      try {
-        const { backup } = await updateJsonFile(file, (data) => writeField(data, field, value))
-        context.ui.toast.show({
-          message: `${field.label} ${value === undefined ? "cleared" : "saved"}${backup ? ` (backup ${path.basename(backup)})` : ""}`,
-          variant: "success",
-        })
-      } catch (error) {
-        const message = error instanceof ConfigWriteError ? error.message : `Save failed: ${String(error)}`
-        context.ui.toast.show({ message, variant: "error" })
+      const saved = await saveGlobal((data) => writeField(data, field, value))
+      if (!saved) {
         await refresh()
         return false
       }
+      if (!saved.converted)
+        context.ui.toast.show({
+          message: `${field.label} ${value === undefined ? "cleared" : "saved"}${saved.backup ? ` (backup ${path.basename(saved.backup)})` : ""}`,
+          variant: "success",
+        })
       // Not awaited: the dialog reopens with the new value while the server catches up.
       void settle(field, value)
       return true
@@ -328,16 +327,62 @@ export default Plugin.define({
 
     const PAGE = 12
 
-    /**
-     * Models hidden by the global file, read raw because the server drops v1 blacklists while normalizing. An
-     * unreadable file hides nothing; saving reports the problem instead.
-     */
-    function readHidden(): Map<string, Visibility> {
+    /** The global file normalized to V2, or the reason it cannot be read. */
+    function loadGlobal(): { loaded?: Loaded; error?: string } {
       try {
-        return hiddenModels(parse(existsSync(file) ? readFileSync(file, "utf8") : undefined, file))
-      } catch {
-        return new Map()
+        return { loaded: load(file) }
+      } catch (error) {
+        return { error: error instanceof Error ? error.message : String(error) }
       }
+    }
+
+    const listed = (items: string[], limit = 8) =>
+      items.length > limit ? `${items.slice(0, limit).join(", ")} and ${items.length - limit} more` : items.join(", ")
+
+    /** Asks before the first save of a V1 file, which rewrites the whole file as V2. */
+    function confirmConversion(loaded: Loaded) {
+      const name = path.basename(file)
+      const lines = [`Saving rewrites ${name} in the V2 format. What OpenCode applies does not change.`]
+      if (loaded.converted.length) lines.push(`Converted: ${listed(loaded.converted)}.`)
+      if (loaded.dropped.length) lines.push(`Removed, because OpenCode ignores them: ${listed(loaded.dropped)}.`)
+      lines.push("A backup of the current file is kept.")
+      return context.ui.dialog.confirm({ title: `Convert ${name} to V2`, message: lines.join("\n\n"), label: { confirm: "Convert and save" } })
+    }
+
+    /**
+     * Applies `edit` to `base` (by default the file as it is now) and writes the whole file. Asks first when the save
+     * converts a V1 file. Returns undefined, after a toast, when nothing was saved.
+     */
+    async function saveGlobal(edit: (data: Record<string, unknown>) => void, base?: Loaded) {
+      if (!base) {
+        const current = loadGlobal()
+        if (!current.loaded) {
+          context.ui.toast.show({ message: current.error ?? "Could not read the config", variant: "error" })
+          return undefined
+        }
+        base = current.loaded
+      }
+      const converted = converts(base)
+      if (converted && !(await confirmConversion(base))) return undefined
+      try {
+        const result = await saveFile(base, edit)
+        if (converted)
+          context.ui.toast.show({
+            message: `Converted ${path.basename(file)} to V2${result.backup ? ` (backup ${path.basename(result.backup)})` : ""}`,
+            variant: "success",
+          })
+        return { ...result, converted }
+      } catch (error) {
+        const message = error instanceof ConfigWriteError ? error.message : `Save failed: ${String(error)}`
+        context.ui.toast.show({ message, variant: "error" })
+        return undefined
+      }
+    }
+
+    /** Models the global file hides. An unreadable file hides nothing; saving reports the problem instead. */
+    const readHidden = () => {
+      const { loaded } = loadGlobal()
+      return loaded ? hiddenModels(loaded.data) : new Set<string>()
     }
 
     /** With `pattern`, the top row takes a typed pattern (seeded from the search) instead of clearing the setting. */
@@ -348,7 +393,7 @@ export default Plugin.define({
       onDone: (value: string | undefined, query: string) => void
     }) {
       const hidden = readHidden()
-      // Disabled and blacklisted models drop out, except the current one so it stays visible.
+      // Hidden models drop out, except the current one so it stays visible.
       const models = () =>
         (context.data.location.model.list(location()) ?? []).filter((model) => {
           const key = `${model.providerID}/${model.id}`
@@ -695,11 +740,13 @@ export default Plugin.define({
     }
 
     /**
-     * Every model with a checkbox; checked hides it. Writes V2 `disabled`, converting that provider's V1 blacklist on
-     * the first change. Models stay listed after hiding even if the server stops reporting them.
+     * Every model with a checkbox; checked hides it. Models stay listed after hiding even if the server stops reporting
+     * them. Toggles save against the file as the panel loaded it; a file that still needs converting leaves the
+     * dialog to confirm that first.
      */
-    function ModelsPanel() {
-      const [hidden, setHidden] = createSignal(readHidden())
+    function ModelsPanel(props: { onPick: (action: ModelAction) => void }) {
+      let base = loadGlobal()
+      const [hidden, setHidden] = createSignal(base.loaded ? hiddenModels(base.loaded.data) : new Set<string>())
       const names = new Map<string, string | undefined>()
       const seen = new Set<string>()
       const keys = createMemo(() => {
@@ -711,7 +758,6 @@ export default Plugin.define({
         for (const key of hidden().keys()) seen.add(key)
         return [...seen].sort()
       })
-      const providerOf = (key: string) => key.slice(0, key.indexOf("/"))
       const providers = createMemo(() => [...new Set(keys().map(providerOf))])
       const active = createMemo(() => {
         const chosen = picker.providers.filter((id) => providers().includes(id))
@@ -756,21 +802,16 @@ export default Plugin.define({
       let busy = false
       async function toggle(key: string | undefined) {
         if (!key || busy) return
+        if (!base.loaded) {
+          context.ui.toast.show({ message: base.error ?? "Could not read the config", variant: "error" })
+          return
+        }
+        if (converts(base.loaded)) return props.onPick({ model: key })
         busy = true
-        const provider = providerOf(key)
-        const model = key.slice(provider.length + 1)
-        const disable = !hidden().has(key)
         try {
-          let next = hidden()
-          await updateJsonFile(file, (data) => {
-            setModelDisabled(data, provider, model, disable)
-            next = hiddenModels(data)
-          })
-          setHidden(next)
-        } catch (error) {
-          const message = error instanceof ConfigWriteError ? error.message : `Save failed: ${String(error)}`
-          context.ui.toast.show({ message, variant: "error" })
-          setHidden(readHidden())
+          const saved = await saveGlobal(toggleModel(key, !hidden().has(key)), base.loaded)
+          base = saved ? { loaded: saved.loaded } : loadGlobal()
+          setHidden(base.loaded ? hiddenModels(base.loaded.data) : new Set<string>())
         } finally {
           busy = false
         }
@@ -826,7 +867,7 @@ export default Plugin.define({
             <For each={items().slice(top(), top() + PAGE)}>
               {(key, i) => {
                 const position = () => top() + i()
-                const state = () => hidden().get(key)
+                const state = () => hidden().has(key)
                 return (
                   <box
                     flexDirection="row"
@@ -841,8 +882,7 @@ export default Plugin.define({
                     <text fg={state() ? theme.text.muted : theme.text.base} flexGrow={1} wrapMode="none">
                       {state() ? "[x]" : "[ ]"} {key}
                     </text>
-                    <text fg={state() === "blacklisted" ? theme.text.feedback.warning.base : theme.text.muted} wrapMode="none">
-                      {state() === "blacklisted" ? "blacklist (v1) " : ""}
+                    <text fg={theme.text.muted} wrapMode="none">
                       {names.get(key) ?? ""}
                     </text>
                   </box>
@@ -857,14 +897,9 @@ export default Plugin.define({
       )
     }
 
-    /** The global file as written, or the reason it cannot be read. */
-    function readRaw(): { data: Record<string, unknown>; error?: string } {
-      try {
-        return { data: parse(existsSync(file) ? readFileSync(file, "utf8") : undefined, file) }
-      } catch (error) {
-        return { data: {}, error: error instanceof Error ? error.message : String(error) }
-      }
-    }
+    const providerOf = (key: string) => key.slice(0, key.indexOf("/"))
+    const toggleModel = (key: string, disabled: boolean) => (data: Record<string, unknown>) =>
+      setModelDisabled(data, providerOf(key), key.slice(providerOf(key).length + 1), disabled)
 
     // Kept outside the panel, which closes for every prompt, so it reopens with the same search and position.
     const [ruleQuery, setRuleQuery] = createSignal("")
@@ -881,8 +916,8 @@ export default Plugin.define({
 
     /** Rules from the global file in the order OpenCode applies them, last match winning. */
     function PermissionsPanel(props: { onPick: (action: RuleAction) => void }) {
-      const raw = readRaw()
-      const rules = readRules(raw.data)
+      const raw = loadGlobal()
+      const rules = raw.loaded ? readRules(raw.loaded.data) : []
       const actions = [...new Set(rules.map((rule) => rule.action))]
       // Saved actions that no longer exist are ignored; none left means all.
       const active = createMemo(() => {
@@ -919,17 +954,18 @@ export default Plugin.define({
       }
       const selectedIndex = () => (ruleIndex() === 0 ? undefined : items()[ruleIndex() - 1]?.index)
       const pick = (op: RuleAction["op"], index = selectedIndex()) => {
-        if (raw.error) {
-          context.ui.toast.show({ message: raw.error, variant: "error" })
+        const loaded = raw.loaded
+        if (!loaded) {
+          context.ui.toast.show({ message: raw.error ?? "Could not read the config", variant: "error" })
           return
         }
-        if (op === "add") return props.onPick({ op, index: index === undefined ? rules.length : index + 1, rules })
+        if (op === "add") return props.onPick({ op, index: index === undefined ? rules.length : index + 1, rules, loaded })
         if (index === undefined) return
         if ((op === "up" || op === "down") && filtered()) {
           context.ui.toast.show({ message: "Clear the search and action filter to move rules", variant: "warning" })
           return
         }
-        props.onPick({ op, index, rules })
+        props.onPick({ op, index, rules, loaded })
       }
 
       context.keymap.layer(() => ({
@@ -1113,25 +1149,7 @@ export default Plugin.define({
         }
       }
 
-      const legacy = legacyRuleCount(readRaw().data)
-      if (legacy > 0) {
-        const ok = await context.ui.dialog.confirm({
-          title: "Convert permissions",
-          message: `${legacy} rules use the V1 format ("tools" and "permission"). Saving rewrites every rule as V2 "permissions" in the same order, so what is allowed does not change. A backup is kept.`,
-        })
-        if (!ok) return
-      }
-      try {
-        const { backup } = await updateJsonFile(file, (data) => writeRules(data, action.rules, next))
-        if (legacy > 0)
-          context.ui.toast.show({
-            message: `Converted ${legacy} rules to V2${backup ? ` (backup ${path.basename(backup)})` : ""}`,
-            variant: "success",
-          })
-      } catch (error) {
-        const message = error instanceof ConfigWriteError ? error.message : `Save failed: ${String(error)}`
-        context.ui.toast.show({ message, variant: "error" })
-      }
+      await saveGlobal((data) => writeRules(data, next), action.loaded)
     }
 
     const when = (date: Date | undefined) => {
@@ -1148,18 +1166,25 @@ export default Plugin.define({
       return `${Math.round(minutes / 60 / 24)}d ago`
     }
 
-    /** Top-level keys that differ between a backup and the current file, as a hint for picking one. */
-    function changedKeys(backup: Backup, current: Record<string, unknown>): string {
-      let data: Record<string, unknown>
+    /**
+     * Top-level keys that differ between a backup and the current file, as a hint for picking one. Both are compared
+     * as V2, so a backup from before the V1 to V2 conversion lists only real differences.
+     */
+    function changedKeys(backup: Backup, current: Loaded | undefined): string {
+      let normalized: ReturnType<typeof toV2>
       try {
-        data = parse(readFileSync(backup.path, "utf8"), backup.path)
+        normalized = toV2(parse(readFileSync(backup.path, "utf8"), backup.path))
       } catch {
         return "not readable"
       }
-      const keys = [...new Set([...Object.keys(data), ...Object.keys(current)])].filter(
-        (key) => JSON.stringify(data[key]) !== JSON.stringify(current[key]),
+      const data = normalized.data
+      const now = current?.data ?? {}
+      const conversion = normalized.converted.length > 0 || normalized.dropped.length > 0
+      const keys = [...new Set([...Object.keys(data), ...Object.keys(now)])].filter(
+        (key) => JSON.stringify(data[key]) !== JSON.stringify(now[key]),
       )
-      return keys.length ? `differs in ${keys.join(", ")}` : "same as current"
+      const differs = keys.length ? `differs in ${keys.join(", ")}` : conversion ? "" : "same as current"
+      return [conversion && current && !converts(current) ? "v1 to v2 conversion" : "", differs].filter(Boolean).join(", ")
     }
 
     const [restoreIndex, setRestoreIndex] = createSignal(0)
@@ -1168,7 +1193,7 @@ export default Plugin.define({
     function RestorePanel(props: { onPick: (action: RestoreAction) => void }) {
       const [backups, setBackups] = createSignal<{ backup: Backup; summary: string }[] | undefined>()
       void listBackups(file).then((list) => {
-        const current = readRaw().data
+        const current = loadGlobal().loaded
         setBackups(list.map((backup) => ({ backup, summary: changedKeys(backup, current) })))
         if (restoreIndex() >= list.length) setRestoreIndex(0)
       })
@@ -1299,7 +1324,7 @@ export default Plugin.define({
         const descriptor = described.get(entry.spec)
         if (descriptor) return descriptor.title
         const count = inferFields(entry.options).length
-        return count ? `${count} option${count === 1 ? "" : "s"} set` : "no options set"
+        return count ? `${count} option${count === 1 ? "" : "s"} set` : "nothing set or registered"
       }
 
       context.keymap.layer(() => ({
@@ -1405,11 +1430,11 @@ export default Plugin.define({
               esc
             </text>
           </box>
-          <Show when={props.description}>
-            <text fg={theme.text.muted}>{props.description}</text>
-          </Show>
+          <For each={props.description ? props.description.split("\n") : []}>
+            {(line) => <text fg={theme.text.muted}>{line}</text>}
+          </For>
           <box marginTop={1} flexDirection="column">
-            <Show when={props.fields.length} fallback={<text fg={theme.text.muted}>No options set. This plugin does not describe its options.</text>}>
+            <Show when={props.fields.length} fallback={<text fg={theme.text.muted}>No options are set or registered for this plugin.</text>}>
               <For each={props.fields}>
                 {(field, i) => (
                   <box
@@ -1482,10 +1507,17 @@ export default Plugin.define({
         const entry = currentEntry(target)
         if (!entry) return
         const descriptor = described.get(entry.spec)
+        const fields = descriptor?.options ?? inferFields(entry.options)
         const action = await showOptions({
           title: descriptor?.title ?? entry.name,
-          description: descriptor?.description ?? (descriptor ? undefined : "Options already set in cli.json. A plugin can describe its options to show a full form."),
-          fields: descriptor?.options ?? inferFields(entry.options),
+          description: [
+            fields.length ? "Read from cli.json. Settings can be updated here." : "Read from cli.json.",
+            descriptor?.description,
+            !descriptor && fields.length ? "This plugin doesn't register its settings, so only options already set are shown." : undefined,
+          ]
+            .filter(Boolean)
+            .join("\n"),
+          fields,
           values: entry.options ?? {},
           prefix: [],
           index,
@@ -1692,7 +1724,7 @@ export default Plugin.define({
             </For>
           </box>
           <Show when={current().kind === "models"}>
-            <ModelsPanel />
+            <ModelsPanel onPick={props.onPick} />
           </Show>
           <Show when={current().kind === "permissions"}>
             <PermissionsPanel onPick={props.onPick} />
@@ -1786,6 +1818,10 @@ export default Plugin.define({
           }
           if ("op" in action) {
             await editRules(action)
+            continue
+          }
+          if ("model" in action) {
+            await saveGlobal(toggleModel(action.model, !readHidden().has(action.model)))
             continue
           }
           if (!action.reset) {

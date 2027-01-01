@@ -1,0 +1,10 @@
+{
+  "tools": { "write": false, "webfetch": true },
+  "permission": {
+    "read": "allow",
+    "bash": { "*": "ask", "git status": "allow", "rm *": "deny" },
+    "task": "deny",
+    "external_directory": { "/tmp/*": "allow" }
+  },
+  "permissions": [{ "action": "read", "resource": "*/.env*", "effect": "deny" }]
+}

@@ -1,0 +1,8 @@
+{
+  "autoupdate": "notify",
+  "autoshare": true,
+  "snapshot": false,
+  "compaction": { "auto": true, "reserved": 2000, "preserve_recent_tokens": 500 },
+  "skills": { "paths": ["./skills"], "urls": ["https://example.com/skills"] },
+  "instructions": ["./AGENTS.md"]
+}

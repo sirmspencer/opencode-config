@@ -1,0 +1,40 @@
+{
+  "type": "normalized",
+  "encoded": {
+    "agents": {
+      "plan": {
+        "model": {
+          "providerID": "example",
+          "model": "planner",
+          "variant": "high"
+        }
+      },
+      "build": {
+        "model": {
+          "providerID": "example",
+          "model": "builder"
+        },
+        "system": "Build carefully"
+      },
+      "title": {
+        "model": {
+          "providerID": "example",
+          "model": "title"
+        }
+      },
+      "review": {
+        "model": {
+          "providerID": "example",
+          "model": "reviewer"
+        },
+        "mode": "primary"
+      }
+    },
+    "model": {
+      "providerID": "example",
+      "model": "main"
+    },
+    "default_agent": "plan"
+  },
+  "diagnostics": []
+}

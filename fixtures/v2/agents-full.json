@@ -1,0 +1,92 @@
+{
+  "type": "normalized",
+  "encoded": {
+    "agents": {
+      "writer": {
+        "model": {
+          "providerID": "example",
+          "model": "writer",
+          "variant": "low"
+        },
+        "request": {
+          "body": {
+            "seed": 7,
+            "reasoningEffort": "high",
+            "temperature": 0.3,
+            "top_p": 0.9
+          }
+        },
+        "system": "Write clearly",
+        "description": "Writes docs",
+        "mode": "subagent",
+        "hidden": true,
+        "color": "#aaaaaa",
+        "steps": 12,
+        "disabled": false,
+        "permissions": [
+          {
+            "action": "edit",
+            "resource": "*",
+            "effect": "allow"
+          },
+          {
+            "action": "webfetch",
+            "resource": "*",
+            "effect": "allow"
+          },
+          {
+            "action": "shell",
+            "resource": "*",
+            "effect": "ask"
+          },
+          {
+            "action": "shell",
+            "resource": "ls",
+            "effect": "allow"
+          }
+        ]
+      },
+      "named": {
+        "color": "#123456",
+        "steps": 3
+      },
+      "title": {
+        "model": {
+          "providerID": "example",
+          "model": "small"
+        }
+      },
+      "focus": {
+        "system": "Stay focused",
+        "mode": "primary",
+        "permissions": [
+          {
+            "action": "*",
+            "resource": "*",
+            "effect": "ask"
+          }
+        ]
+      }
+    }
+  },
+  "diagnostics": [
+    {
+      "kind": "unsupported",
+      "path": [
+        "agent",
+        "named",
+        "name"
+      ],
+      "message": "omitted unsupported legacy setting"
+    },
+    {
+      "kind": "unsupported",
+      "path": [
+        "agent",
+        "named",
+        "model"
+      ],
+      "message": "omitted unsupported legacy model reference"
+    }
+  ]
+}

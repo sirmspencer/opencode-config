@@ -1,0 +1,8 @@
+{
+  "mcp": {
+    "files": { "type": "local", "command": ["npx", "-y", "@example/files"], "environment": { "MODE": "debug" }, "enabled": false },
+    "ignored-env": { "type": "local", "command": ["npx", "example"], "env": { "EXAMPLE": "value" } },
+    "web": { "type": "remote", "url": "https://example.com/mcp", "headers": { "X-Example": "1" } },
+    "servers": { "modern": { "type": "remote", "url": "https://example.com/modern" } }
+  }
+}

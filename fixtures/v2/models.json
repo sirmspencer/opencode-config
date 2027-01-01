@@ -1,0 +1,43 @@
+{
+  "type": "normalized",
+  "encoded": {
+    "providers": {
+      "alpha": {},
+      "beta": {
+        "models": {
+          "kept": {
+            "disabled": true
+          }
+        }
+      }
+    }
+  },
+  "diagnostics": [
+    {
+      "kind": "unsupported",
+      "path": [
+        "provider",
+        "alpha",
+        "blacklist"
+      ],
+      "message": "omitted unsupported legacy setting"
+    },
+    {
+      "kind": "unsupported",
+      "path": [
+        "provider",
+        "beta",
+        "blacklist"
+      ],
+      "message": "omitted unsupported legacy setting"
+    },
+    {
+      "kind": "conflict",
+      "path": [
+        "providers",
+        "beta"
+      ],
+      "message": "retained native value over legacy value"
+    }
+  ]
+}

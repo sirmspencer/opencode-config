@@ -1,0 +1,153 @@
+{
+  "type": "normalized",
+  "encoded": {
+    "providers": {
+      "local": {
+        "name": "Local",
+        "package": "aisdk:@ai-sdk/openai-compatible",
+        "compatibility": {
+          "supportsPromptCacheKey": true
+        },
+        "settings": {
+          "apiKey": "{env:EXAMPLE_KEY}",
+          "baseURL": "http://localhost:8080/v1"
+        },
+        "headers": {
+          "X-Example": "1"
+        },
+        "body": {
+          "keep": true
+        },
+        "models": {
+          "small": {
+            "modelID": "small-v1",
+            "name": "Small",
+            "compatibility": {
+              "reasoningField": "reasoning_content",
+              "supportsThinkingBlockBinding": false
+            },
+            "settings": {
+              "reasoningEffort": "low"
+            },
+            "body": {
+              "top_k": 5
+            },
+            "capabilities": {
+              "tools": true,
+              "input": [
+                "text",
+                "image"
+              ]
+            },
+            "variants": [
+              {
+                "id": "fast",
+                "settings": {
+                  "reasoningEffort": "minimal"
+                }
+              }
+            ],
+            "cost": [
+              {
+                "input": 1,
+                "output": 2,
+                "cache": {
+                  "read": 0.1
+                }
+              },
+              {
+                "tier": {
+                  "type": "context",
+                  "size": 200000
+                },
+                "input": 3,
+                "output": 4,
+                "cache": {}
+              }
+            ],
+            "disabled": true,
+            "limit": {
+              "context": 32000,
+              "output": 4096
+            }
+          }
+        }
+      },
+      "api-only": {
+        "env": [
+          "EXAMPLE_KEY"
+        ],
+        "settings": {
+          "timeout": 1000,
+          "baseURL": "https://example.com/v1"
+        }
+      },
+      "azure": {
+        "env": [
+          "EXAMPLE_KEY"
+        ],
+        "package": "aisdk:@ai-sdk/openai-compatible",
+        "settings": {
+          "baseURL": "https://${AZURE_COGNITIVE_SERVICES_RESOURCE_NAME}.cognitiveservices.azure.com/openai"
+        }
+      }
+    },
+    "policies": [
+      {
+        "action": "provider.use",
+        "resource": "*",
+        "effect": "deny"
+      },
+      {
+        "action": "provider.use",
+        "resource": "local",
+        "effect": "allow"
+      },
+      {
+        "action": "provider.use",
+        "resource": "azure",
+        "effect": "allow"
+      },
+      {
+        "action": "provider.use",
+        "resource": "api-only",
+        "effect": "deny"
+      }
+    ],
+    "model": {
+      "providerID": "azure",
+      "model": "example-model"
+    }
+  },
+  "diagnostics": [
+    {
+      "kind": "unsupported",
+      "path": [
+        "provider",
+        "local",
+        "whitelist"
+      ],
+      "message": "omitted unsupported legacy setting"
+    },
+    {
+      "kind": "unsupported",
+      "path": [
+        "provider",
+        "local",
+        "blacklist"
+      ],
+      "message": "omitted unsupported legacy setting"
+    },
+    {
+      "kind": "unsupported",
+      "path": [
+        "provider",
+        "local",
+        "models",
+        "small",
+        "release_date"
+      ],
+      "message": "omitted unsupported legacy setting"
+    }
+  ]
+}

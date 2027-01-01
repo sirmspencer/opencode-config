@@ -1,0 +1,40 @@
+{
+  "type": "normalized",
+  "encoded": {
+    "mcp": {
+      "servers": {
+        "files": {
+          "type": "local",
+          "command": [
+            "npx",
+            "-y",
+            "@example/files"
+          ],
+          "environment": {
+            "MODE": "debug"
+          },
+          "disabled": true
+        },
+        "ignored-env": {
+          "type": "local",
+          "command": [
+            "npx",
+            "example"
+          ]
+        },
+        "web": {
+          "type": "remote",
+          "url": "https://example.com/mcp",
+          "headers": {
+            "X-Example": "1"
+          }
+        },
+        "modern": {
+          "type": "remote",
+          "url": "https://example.com/modern"
+        }
+      }
+    }
+  },
+  "diagnostics": []
+}

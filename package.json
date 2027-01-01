@@ -8,11 +8,15 @@
     "./tui": "./src/tui.tsx"
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "golden": "bun scripts/golden.ts"
   },
   "peerDependencies": {
     "@opentui/core": ">=0.8.0",
     "@opentui/solid": ">=0.8.0",
     "solid-js": ">=1.9.0"
+  },
+  "devDependencies": {
+    "effect": "4.1.0"
   }
 }

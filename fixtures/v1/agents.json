@@ -1,0 +1,13 @@
+{
+  "model": "example/main",
+  "small_model": "example/small",
+  "agent": {
+    "plan": { "model": "example/planner", "variant": "high" },
+    "build": { "model": "example/builder", "prompt": "Build carefully" },
+    "title": { "model": "example/title" }
+  },
+  "mode": {
+    "review": { "model": "example/reviewer" }
+  },
+  "default_agent": "plan"
+}

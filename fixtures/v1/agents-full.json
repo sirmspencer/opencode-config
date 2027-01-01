@@ -1,0 +1,24 @@
+{
+  "agent": {
+    "writer": {
+      "model": "example/writer",
+      "variant": "low",
+      "prompt": "Write clearly",
+      "temperature": 0.3,
+      "top_p": 0.9,
+      "options": { "seed": 7 },
+      "reasoningEffort": "high",
+      "description": "Writes docs",
+      "mode": "subagent",
+      "hidden": true,
+      "color": "primary",
+      "maxSteps": 12,
+      "disable": false,
+      "tools": { "write": false, "webfetch": true },
+      "permission": { "bash": { "*": "ask", "ls": "allow" }, "edit": "allow" }
+    },
+    "named": { "name": "Old name", "model": "not-a-model", "steps": 3, "color": "#123456" }
+  },
+  "mode": { "focus": { "prompt": "Stay focused", "permission": "ask" } },
+  "small_model": "example/small"
+}

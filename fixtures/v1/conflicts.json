@@ -1,0 +1,10 @@
+{
+  "autoupdate": true,
+  "update": "disable",
+  "snapshot": true,
+  "snapshots": false,
+  "agent": { "plan": { "model": "example/v1" } },
+  "agents": { "plan": { "steps": 3 } },
+  "provider": { "alpha": { "blacklist": ["x"] } },
+  "providers": { "alpha": { "models": { "y": { "disabled": true } } } }
+}

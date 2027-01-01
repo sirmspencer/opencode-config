@@ -1,0 +1,13 @@
+{
+  "plugin": ["example-plugin", ["example-options", { "a": 1 }]],
+  "plugins": ["native-plugin"],
+  "mcp": {
+    "timeout": 3000,
+    "oauthy": { "type": "remote", "url": "https://example.com/mcp", "oauth": { "clientId": "example-id", "scope": "read" }, "timeout": 2000 },
+    "toggle": { "enabled": false }
+  },
+  "experimental": { "mcp_timeout": 9000, "batch_tool": true },
+  "compaction": { "tail_turns": 3, "auto": false },
+  "tools": { "experimental_image_generate": false },
+  "permissions": [{ "action": "experimental_video_generate", "resource": "*", "effect": "ask" }]
+}

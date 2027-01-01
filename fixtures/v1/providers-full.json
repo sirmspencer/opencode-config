@@ -1,0 +1,31 @@
+{
+  "model": "azure-cognitive-services/example-model",
+  "provider": {
+    "local": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Local",
+      "options": { "baseURL": "http://localhost:8080/v1", "apiKey": "{env:EXAMPLE_KEY}", "headers": { "X-Example": "1" }, "body": { "keep": true }, "setCacheKey": true },
+      "models": {
+        "small": {
+          "name": "Small",
+          "id": "small-v1",
+          "limit": { "context": 32000.9, "output": 4096 },
+          "cost": { "input": 1, "output": 2, "cache_read": 0.1, "context_over_200k": { "input": 3, "output": 4 } },
+          "tool_call": true,
+          "modalities": { "input": ["text", "image"] },
+          "options": { "reasoningEffort": "low", "top_k": 5, "thinking": { "blockBinding": false } },
+          "interleaved": { "field": "reasoning_content" },
+          "variants": { "fast": { "disabled": true, "reasoningEffort": "minimal" } },
+          "release_date": "2024-01-01",
+          "status": "deprecated"
+        }
+      },
+      "blacklist": ["old"],
+      "whitelist": ["small"]
+    },
+    "api-only": { "api": "https://example.com/v1", "env": ["EXAMPLE_KEY"], "options": { "timeout": 1000 } },
+    "azure-cognitive-services": { "npm": "@ai-sdk/openai-compatible", "env": ["EXAMPLE_KEY", "AZURE_COGNITIVE_SERVICES_RESOURCE_NAME"] }
+  },
+  "enabled_providers": ["local", "azure-cognitive-services"],
+  "disabled_providers": ["api-only"]
+}

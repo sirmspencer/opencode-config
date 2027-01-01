@@ -1,0 +1,96 @@
+{
+  "type": "normalized",
+  "encoded": {
+    "permissions": [
+      {
+        "action": "generate_image",
+        "resource": "*",
+        "effect": "deny"
+      },
+      {
+        "action": "generate_video",
+        "resource": "*",
+        "effect": "ask"
+      }
+    ],
+    "plugins": [
+      "example-plugin",
+      {
+        "package": "example-options",
+        "options": {
+          "a": 1
+        }
+      },
+      "native-plugin"
+    ],
+    "mcp": {
+      "timeout": {
+        "catalog": 3000,
+        "execution": 3000,
+        "startup": 3000
+      },
+      "servers": {
+        "oauthy": {
+          "type": "remote",
+          "url": "https://example.com/mcp",
+          "oauth": {
+            "client_id": "example-id",
+            "scope": "read"
+          },
+          "timeout": {
+            "startup": 2000,
+            "catalog": 2000,
+            "execution": 2000
+          }
+        }
+      }
+    },
+    "compaction": {
+      "auto": false
+    }
+  },
+  "diagnostics": [
+    {
+      "kind": "conflict",
+      "path": [
+        "mcp",
+        "timeout",
+        "catalog"
+      ],
+      "message": "retained native value over legacy value"
+    },
+    {
+      "kind": "conflict",
+      "path": [
+        "mcp",
+        "timeout",
+        "execution"
+      ],
+      "message": "retained native value over legacy value"
+    },
+    {
+      "kind": "unsupported",
+      "path": [
+        "mcp",
+        "toggle"
+      ],
+      "message": "omitted enabled-only legacy MCP entry"
+    },
+    {
+      "kind": "unsupported",
+      "path": [
+        "compaction",
+        "tail_turns"
+      ],
+      "message": "omitted unsupported legacy setting"
+    },
+    {
+      "kind": "unsupported",
+      "path": [
+        "experimental",
+        "batch_tool"
+      ],
+      "message": "omitted unsupported legacy setting"
+    }
+  ]
+}

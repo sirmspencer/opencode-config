@@ -1,0 +1,9 @@
+{
+  "command": {
+    "review": { "template": "Review $ARGUMENTS", "description": "Review code", "agent": "plan", "model": "example/reviewer", "variant": "high", "subtask": true },
+    "broken": { "description": "No template" }
+  },
+  "commands": { "native": { "template": "Native" } },
+  "reference": { "docs": "./docs", "repo": { "repository": "https://example.com/repo.git", "branch": "main" } },
+  "attachment": { "image": { "auto_resize": true, "max_width": 1024 } }
+}

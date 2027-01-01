@@ -1,0 +1,9 @@
+{
+  "provider": {
+    "alpha": { "blacklist": ["old-one", "old-two"] },
+    "beta": { "blacklist": ["gone"] }
+  },
+  "providers": {
+    "beta": { "models": { "kept": { "disabled": true } } }
+  }
+}

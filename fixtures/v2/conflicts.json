@@ -1,0 +1,62 @@
+{
+  "type": "normalized",
+  "encoded": {
+    "snapshots": false,
+    "update": "disable",
+    "agents": {
+      "plan": {
+        "steps": 3
+      }
+    },
+    "providers": {
+      "alpha": {
+        "models": {
+          "y": {
+            "disabled": true
+          }
+        }
+      }
+    }
+  },
+  "diagnostics": [
+    {
+      "kind": "conflict",
+      "path": [
+        "update"
+      ],
+      "message": "retained native value over legacy value"
+    },
+    {
+      "kind": "conflict",
+      "path": [
+        "agents",
+        "plan"
+      ],
+      "message": "retained native value over legacy value"
+    },
+    {
+      "kind": "unsupported",
+      "path": [
+        "provider",
+        "alpha",
+        "blacklist"
+      ],
+      "message": "omitted unsupported legacy setting"
+    },
+    {
+      "kind": "conflict",
+      "path": [
+        "providers",
+        "alpha"
+      ],
+      "message": "retained native value over legacy value"
+    },
+    {
+      "kind": "conflict",
+      "path": [
+        "snapshots"
+      ],
+      "message": "retained native value over legacy value"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "commit": "74a10c44e9f18c2c05172aba44b45b7e62fcb628",
+  "files": {
+    "core/src/config/normalize.ts": "427d4861dee4acc256a3232f7e0a46ea9fffd977fed615325c08e6759c74910b",
+    "core/src/v1/config/agent.ts": "236a990fd2cc70ec20b082a4a775b2c0e3f88e82880497a02aad26f157ebbf6b",
+    "core/src/v1/config/command.ts": "65a1d420b42de61402c4d0d4432ec1b4fa6015c5bd4d641aee2c565e9dfe71f3",
+    "core/src/v1/config/mcp.ts": "e39ce8326b9dd305ec638b8ff894ca334f7f45256196dd3bb166137e5c060b18",
+    "core/src/v1/config/migrate.ts": "7fe959b5a3af421d53453b840413732516a7a4247601d5f5b6dafe0e43fcb6d5",
+    "core/src/v1/config/permission.ts": "f40f7a6f1e6c64154755731fdbc60c88d83e168261b0e8c67abd69ea9d153411",
+    "core/src/v1/config/plugin.ts": "73e2aa1068b02968be736bd71518f01bfc716ec88ebd1b41a2b583876d95262e",
+    "core/src/v1/config/provider-options.ts": "61340572579d4f4b133d4e608a41d59f276d92042f7904561a7d595c25614672",
+    "core/src/v1/config/provider.ts": "d2d71bac6677005625ed9e0d74ba479a2701b2d3de211d4a3172fbc97221b46a",
+    "schema/src/config.ts": "816998c3c8327bea37f79b3d1e36845b07d1d1c7acfa453715ecd0e047f905d3",
+    "schema/src/config/agent.ts": "542701aeef8dfe13411e36dcd00943d32843784ebcfde2b0be9f90c6519cf75a",
+    "schema/src/config/compaction.ts": "ce46ea160a98ac1b7f2cbecf21107d3f6bb1c441134b66c8d1e6976576f4f545",
+    "schema/src/config/mcp.ts": "72c8335c68fa0d72ad41bf784dea478325a769e7a39743dc242d760fdb9d951e",
+    "schema/src/config/model.ts": "6ef6e0771e5b0c8974af58734c5e8b5863a99929f8c5c74311ba51f10c13c75e",
+    "schema/src/config/provider.ts": "a1b2e7b7967a0d076daf590d3c332b6a5988e6bd70a9dfcae9571650d6122c33",
+    "schema/src/mcp.ts": "05d173375c305d99692126707d9304b87c71692099ada0dfc59a3e1e8da61fc0",
+    "schema/src/permission.ts": "45b63a6d9f7619d9285663111f26a9a939d64683cac3272881e6dd196409bc1d"
+  }
+}

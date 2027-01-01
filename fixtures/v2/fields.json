@@ -1,0 +1,23 @@
+{
+  "type": "normalized",
+  "encoded": {
+    "snapshots": false,
+    "update": "notify",
+    "share": "auto",
+    "skills": [
+      "./skills",
+      "https://example.com/skills"
+    ],
+    "compaction": {
+      "auto": true,
+      "keep": {
+        "tokens": 500
+      },
+      "buffer": 2000
+    },
+    "instructions": [
+      "./AGENTS.md"
+    ]
+  },
+  "diagnostics": []
+}

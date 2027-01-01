@@ -76,53 +76,69 @@ async function prune(file: string, keep: number) {
 }
 
 /**
+ * Writes `text` in place of `original`. Returns the backup path (undefined when there was no file), or "changed" when
+ * the backup shows the file was not `original`; the other writer's version is put back.
+ */
+async function commit(file: string, original: string | undefined, text: string, options: WriteOptions, attempt: number) {
+  const temp = await writeTemp(file, text)
+  try {
+    parse(await readFile(temp, "utf8"), temp)
+  } catch (error) {
+    await rm(temp, { force: true })
+    throw error
+  }
+
+  await options.beforeBackup?.(attempt)
+
+  // Back up whatever is there now, then replace immediately so nothing runs between them.
+  let backup: string | undefined = `${file}.bak.${stamp()}`
+  await copyFile(file, backup).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error
+    backup = undefined
+  })
+  await rename(temp, file)
+
+  // Validate what was written.
+  const written = await read(file)
+  if (written !== text)
+    throw new ConfigWriteError(
+      `${path.basename(file)} does not match what was saved${backup ? `; the previous version is in ${backup}` : ""}`,
+    )
+
+  // Conflict check: the backup must match what the change was based on.
+  const previous = backup ? await readFile(backup, "utf8") : undefined
+  if (previous !== original) {
+    if (previous === undefined) await rm(file, { force: true })
+    else await replaceWith(file, previous)
+    if (backup) await rm(backup, { force: true })
+    return "changed" as const
+  }
+
+  await prune(file, options.backups ?? 10)
+  return backup
+}
+
+/**
  * Applies `mutate` to the parsed file and saves it. Returns the backup path, or undefined when the file did not exist
  * before.
+ *
+ * With `base`, the first attempt applies `mutate` to that earlier read instead of reading again, so a dialog can save
+ * what it loaded. Whenever the file turns out to differ from what the change was based on, the other writer's version
+ * is put back and `mutate` runs again on top of it.
  */
 export async function updateJsonFile(
   file: string,
   mutate: (data: Json) => void,
-  options: WriteOptions = {},
-): Promise<{ backup?: string }> {
-  const { backups = 10, attempts = 3, beforeBackup } = options
+  options: WriteOptions & { base?: { text: string | undefined; data: Json } } = {},
+): Promise<{ backup?: string; text: string; data: Json }> {
+  const { attempts = 3, base } = options
   for (let attempt = 1; attempt <= attempts; attempt++) {
-    // Read and apply.
-    const original = await read(file)
-    const data = parse(original, file)
+    const original = attempt === 1 && base ? base.text : await read(file)
+    const data = attempt === 1 && base ? structuredClone(base.data) : parse(original, file)
     mutate(data)
-    const next = serialize(data)
-
-    // Write temp and confirm it parses.
-    const temp = await writeTemp(file, next)
-    try {
-      parse(await readFile(temp, "utf8"), temp)
-    } catch (error) {
-      await rm(temp, { force: true })
-      throw error
-    }
-
-    await beforeBackup?.(attempt)
-
-    // Back up, then replace immediately so nothing runs between them.
-    const backup = original === undefined ? undefined : `${file}.bak.${stamp()}`
-    if (backup) await copyFile(file, backup)
-    await rename(temp, file)
-
-    // Validate what was written.
-    const written = await read(file)
-    if (written !== next)
-      throw new ConfigWriteError(
-        `${path.basename(file)} does not match what was saved${backup ? `; the previous version is in ${backup}` : ""}`,
-      )
-
-    // Conflict check: the backup must match what was read.
-    if (backup && (await readFile(backup, "utf8")) !== original) {
-      await replaceWith(file, await readFile(backup, "utf8"))
-      continue
-    }
-
-    await prune(file, backups)
-    return { backup }
+    const text = serialize(data)
+    const backup = await commit(file, original, text, options, attempt)
+    if (backup !== "changed") return { backup, text, data }
   }
   throw new ConfigWriteError(`${path.basename(file)} kept changing while saving; try again`)
 }
