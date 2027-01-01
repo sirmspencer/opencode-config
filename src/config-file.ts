@@ -18,6 +18,8 @@ export type Loaded = {
   converted: string[]
   /** V1 entries OpenCode ignores, which saving removes. */
   dropped: string[]
+  /** Top-level keys OpenCode ignores, which saving keeps as written. */
+  ignored: string[]
 }
 
 const readText = (file: string) => {
@@ -32,8 +34,8 @@ const readText = (file: string) => {
 /** Reads and normalizes `file`. Throws ConfigWriteError when it is not a plain JSON object. */
 export function load(file: string): Loaded {
   const text = readText(file)
-  const { data, converted, dropped } = toV2(parse(text, file))
-  return { file, text, data, converted, dropped }
+  const { data, converted, dropped, ignored } = toV2(parse(text, file))
+  return { file, text, data, converted, dropped, ignored }
 }
 
 /** Whether saving also converts the file from V1. */
@@ -52,6 +54,6 @@ export async function save(loaded: Loaded, edit: (data: Json) => void, options?:
     },
     { ...options, base: loaded },
   )
-  const next: Loaded = { file: loaded.file, text, data, converted: [], dropped: [] }
+  const next: Loaded = { file: loaded.file, text, data, converted: [], dropped: [], ignored: loaded.ignored }
   return { backup, loaded: next }
 }

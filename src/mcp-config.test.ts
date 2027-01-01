@@ -1,7 +1,20 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { addServer, checkServer, parsePairs, parseSnippet, resolveEnv, serverNames, splitCommand, type Checks } from "./mcp-config.ts"
-import { ConfigWriteError } from "./safe-write.ts"
+import {
+  addServer,
+  checkServer,
+  parsePairs,
+  parseInput,
+  parseSnippet,
+  removeServer,
+  resolveEnv,
+  serverNames,
+  setServerValue,
+  splitCommand,
+  suggestName,
+  type Checks,
+} from "./mcp-config.ts"
+import { ConfigWriteError, getPath } from "./safe-write.ts"
 
 const checks = (overrides: Partial<Checks> = {}): Checks => ({
   which: (command) => ["npx", "uvx", "node"].includes(command),
@@ -10,18 +23,16 @@ const checks = (overrides: Partial<Checks> = {}): Checks => ({
   ...overrides,
 })
 
-const mixed = () => ({
+const v2 = () => ({
   model: "a/m",
   mcp: {
-    legacy: { type: "local", command: ["npx", "legacy"], enabled: true },
-    timeout: 5000,
-    servers: { modern: { type: "remote", url: "https://example.com/mcp" } },
+    timeout: { startup: 5000 },
+    servers: { modern: { type: "remote", url: "https://example.com/mcp" }, other: { type: "local", command: ["npx", "other"] } },
   },
 })
 
-test("reads server names from V1 and V2 entries", () => {
-  assert.deepEqual([...serverNames(mixed())].sort(), ["legacy", "modern"])
-  assert.deepEqual([...serverNames({ mcp: { servers: { type: "local", command: ["x"] } } })], ["servers"])
+test("reads server names from mcp.servers", () => {
+  assert.deepEqual([...serverNames(v2())].sort(), ["modern", "other"])
   assert.equal(serverNames({}).size, 0)
 })
 
@@ -75,13 +86,11 @@ test("splits command lines and pairs", () => {
   assert.equal(parsePairs("A=1 nope"), "invalid")
 })
 
-test("checks names against both formats", () => {
-  const names = serverNames(mixed())
+test("checks names", () => {
+  const names = serverNames(v2())
   const local = { type: "local" as const, command: ["npx", "x"] }
-  assert.deepEqual(checkServer("legacy", local, names, checks()).errors, ["A server named legacy already exists"])
   assert.deepEqual(checkServer("modern", local, names, checks()).errors, ["A server named modern already exists"])
   assert.deepEqual(checkServer("bad name", local, names, checks()).errors.length, 1)
-  assert.deepEqual(checkServer("servers", local, names, checks()).errors, ['"servers" is reserved'])
   assert.deepEqual(checkServer("fresh", local, names, checks()), { errors: [], warnings: [] })
 })
 
@@ -118,22 +127,76 @@ test("resolves environment references only for the test", () => {
   assert.deepEqual(server.environment, { A: "{env:EXAMPLE_TOKEN}", B: "x-{env:NONE}" })
 })
 
-test("adds servers as V2 next to V1 entries", () => {
-  const data: Record<string, unknown> = mixed()
+test("adds, edits and removes servers", () => {
+  const data: Record<string, unknown> = v2()
   addServer(data, "fresh", { type: "local", command: ["npx", "fresh"] })
-  assert.deepEqual((data.mcp as Record<string, unknown>).servers, {
-    modern: { type: "remote", url: "https://example.com/mcp" },
-    fresh: { type: "local", command: ["npx", "fresh"] },
-  })
-  assert.deepEqual((data.mcp as Record<string, unknown>).legacy, { type: "local", command: ["npx", "legacy"], enabled: true })
+  assert.deepEqual(getPath(data, ["mcp", "servers", "fresh"]), { type: "local", command: ["npx", "fresh"] })
+  setServerValue(data, "fresh", "local", ["timeout", "startup"], 5000)
+  assert.deepEqual(getPath(data, ["mcp", "servers", "fresh", "timeout"]), { startup: 5000 })
+  assert.throws(() => setServerValue(data, "fresh", "remote", ["url"], "https://example.com"), ConfigWriteError)
+  assert.throws(() => setServerValue(data, "gone", "local", ["cwd"], "/srv"), ConfigWriteError)
+  removeServer(data, "fresh")
+  assert.deepEqual([...serverNames(data)].sort(), ["modern", "other"])
 
   const empty: Record<string, unknown> = {}
   addServer(empty, "first", { type: "remote", url: "https://example.com" })
   assert.deepEqual(empty, { mcp: { servers: { first: { type: "remote", url: "https://example.com" } } } })
 })
 
-test("refuses duplicates and a V1 server named servers", () => {
-  assert.throws(() => addServer(mixed(), "legacy", { type: "local", command: ["x"] }), ConfigWriteError)
-  const odd = { mcp: { servers: { type: "local", command: ["x"] } } }
-  assert.throws(() => addServer(odd, "new", { type: "local", command: ["x"] }), ConfigWriteError)
+test("refuses duplicates", () => {
+  assert.throws(() => addServer(v2(), "modern", { type: "local", command: ["x"] }), ConfigWriteError)
+})
+
+test("keeps V2-only keys from an OpenCode snippet and converts V1 OAuth names", () => {
+  const { servers } = parseSnippet(
+    JSON.stringify({
+      mcp: {
+        servers: {
+          remote: {
+            type: "remote",
+            url: "https://example.com/mcp",
+            pool: false,
+            identity: "work",
+            oauth: { clientId: "example-id", auth_server_metadata_url: "https://example.com/.well-known" },
+            timeout: 2000,
+            disabled: true,
+          },
+        },
+      },
+    }),
+  )
+  assert.deepEqual(servers, [
+    {
+      name: "remote",
+      ignored: [],
+      server: {
+        type: "remote",
+        url: "https://example.com/mcp",
+        oauth: { client_id: "example-id", auth_server_metadata_url: "https://example.com/.well-known" },
+        timeout: { startup: 2000, catalog: 2000, execution: 2000 },
+        disabled: true,
+        pool: false,
+        identity: "work",
+      },
+    },
+  ])
+})
+
+test("reads a package name, command, URL or snippet from one input", () => {
+  const which = (command: string) => command === "docker"
+  const commands = (text: string) => parseInput(text, which).candidates.map((item) => (item.server.type === "local" ? item.server.command.join(" ") : item.server.url))
+  assert.deepEqual(commands("@modelcontextprotocol/server-everything"), ["npx -y @modelcontextprotocol/server-everything"])
+  assert.deepEqual(commands("mcp-server-fetch"), ["npx -y mcp-server-fetch", "uvx mcp-server-fetch"])
+  assert.deepEqual(commands("docker"), ["docker", "npx -y docker", "uvx docker"])
+  assert.deepEqual(commands("uvx mcp-server-fetch --flag"), ["uvx mcp-server-fetch --flag"])
+  assert.deepEqual(commands("https://example.com/mcp"), ["https://example.com/mcp"])
+  assert.deepEqual(commands('{"command": "npx", "args": ["x"]}'), ["npx x"])
+  assert.ok(parseInput("  ", which).error)
+})
+
+test("suggests a name from the package or host", () => {
+  assert.equal(suggestName({ type: "local", command: ["npx", "-y", "@modelcontextprotocol/server-everything"] }), "everything")
+  assert.equal(suggestName({ type: "local", command: ["uvx", "mcp-server-fetch"] }), "fetch")
+  assert.equal(suggestName({ type: "local", command: ["npx", "-y", "@example/files-mcp@1.2.0"] }), "files")
+  assert.equal(suggestName({ type: "remote", url: "https://mcp.example.com/sse" }), "example")
 })

@@ -1,5 +1,7 @@
 import { Plugin } from "@opencode/plugin/tui"
+import { execFile } from "node:child_process"
 import { existsSync, readFileSync, realpathSync } from "node:fs"
+import { promisify } from "node:util"
 import os from "node:os"
 import path from "node:path"
 import { createMemo, createSignal, For, Show } from "solid-js"
@@ -19,11 +21,39 @@ import {
   type RecordField,
   type ValueField,
 } from "./plugin-options.ts"
+import {
+  addServer,
+  checkServer,
+  looksSecret,
+  parseInput,
+  removeServer,
+  resolveEnv,
+  servers as serversOf,
+  setServerValue,
+  splitCommand,
+  suggestName,
+  type Checks,
+  type Server,
+} from "./mcp-config.ts"
 import { EFFECTS, readRules, writeRules, type Rule } from "./permissions-config.ts"
 import { hiddenModels, setModelDisabled } from "./models-config.ts"
 import { converts, load, save as saveFile, type Loaded } from "./config-file.ts"
-import { ConfigWriteError, getPath, listBackups, parse, restoreBackup, updateJsonFile, type Backup } from "./safe-write.ts"
+import { ConfigWriteError, getPath, listBackups, parse, restoreBackup, setPath, updateJsonFile, type Backup } from "./safe-write.ts"
 import { toV2 } from "./v1-to-v2.ts"
+import {
+  addPlugin,
+  findPlugin,
+  inspectLocal,
+  parseNpmView,
+  partsFromManifest,
+  removePlugin,
+  specKind,
+  targetOf,
+  type Kind,
+  type Parts,
+  type Target,
+} from "./plugin-add.ts"
+import { explain } from "./convert-report.ts"
 
 type Kind = "model" | "agent" | "choice" | "toggle" | "text" | "count" | "buffer" | "list"
 type Option = { value: string; title: string; description?: string }
@@ -42,18 +72,31 @@ type Field = {
 }
 type Tab =
   | { id: string; label: string; kind: "fields"; fields: () => Field[] }
-  | { id: string; label: string; kind: "models" | "permissions" | "plugins" | "restore" }
+  | { id: string; label: string; kind: "models" | "permissions" | "mcp" | "plugins" | "restore" }
 type FieldAction = { field: Field; reset: boolean }
 /** `index` is the position in the full rule list; `rules` is the list the dialog showed. */
 type RuleAction = { op: "edit" | "action" | "add" | "remove" | "effect" | "up" | "down"; index: number; rules: Rule[]; loaded: Loaded }
-/** A model toggle that has to leave the dialog, to confirm converting the file first. */
-type ModelAction = { model: string }
 type RestoreAction = { restore: Backup }
-type PluginAction = { plugin: { index: number; spec: string } }
-type ConfigAction = FieldAction | RuleAction | RestoreAction | PluginAction | ModelAction
+/** A plugin entry: its position and spec in the `plugins` list of cli.json or of the global opencode.json. */
+type PluginTarget = { index: number; spec: string; file: "cli" | "server" }
+type PluginAction = { plugin: PluginTarget } | { pluginAdd: true } | { pluginRemove: PluginTarget }
+type ConfigAction = FieldAction | RuleAction | RestoreAction | PluginAction | McpAction
 /** Where the effective value comes from. Only values from the global file, or unset ones, are editable here. */
 type Source = { label: string; editable: boolean }
 type Entry = { type?: string; path?: string; info?: unknown }
+
+/** Form rows beyond the plugin option types: masked name and value pairs, a command line, and a group of rows. */
+type PairsField = { type: "pairs"; key: string[]; label: string; description?: string; default?: undefined; readonly?: boolean; required?: undefined; secret?: undefined }
+type CommandField = { type: "command"; key: string[]; label: string; description?: string; default?: undefined; readonly?: boolean; required?: boolean; secret?: undefined }
+type GroupField = { type: "group"; key: string[]; label: string; description?: string; fields: FormField[]; default?: undefined; readonly?: undefined; required?: undefined; secret?: undefined }
+/** A row that runs something, like removing the thing the form edits. `run` returns true to close the form. */
+type ActionField = { type: "action"; key: string[]; label: string; description?: string; run: () => Promise<boolean>; default?: undefined; readonly?: undefined; required?: undefined; secret?: undefined }
+/** `secret` values are masked and never put back on screen; `required` values cannot be cleared. */
+type FormField = (OptionField & { secret?: boolean; required?: boolean }) | PairsField | CommandField | GroupField | ActionField
+
+/** Literal values are masked; {env:VAR} and {file:path} references are shown. */
+const mask = (value: string) => (/^\{(env|file):[^}]+\}$/.test(value) ? value : "\u2022".repeat(6))
+const commandLine = (parts: unknown[]) => parts.map((part) => (/\s/.test(String(part)) ? `"${part}"` : String(part))).join(" ")
 
 /** The global server config: OPENCODE_CONFIG_DIR, else $XDG_CONFIG_HOME/opencode, else ~/.config/opencode. */
 function globalConfigFile() {
@@ -127,6 +170,12 @@ function display(field: Field, value: unknown) {
   return normalize(value) ?? "not set"
 }
 
+const execFileAsync = promisify(execFile)
+
+/** Where /config reopens after plugins reload, left by the instance that was torn down. */
+const REOPEN_KEY = Symbol.for("opencode-config.reopen")
+type Reopen = { tab: string; index: number }
+
 // Sentinel option value for clearing a setting from the select dialog.
 const UNSET = "\u0000unset"
 // Model picker row that takes a typed pattern instead of a listed model.
@@ -140,6 +189,9 @@ export default Plugin.define({
     // Config layers in priority order, as the server resolved them. Refreshed on open and after each save.
     const [entries, setEntries] = createSignal<Entry[]>([])
     let menuOpen = false
+    // Set when OpenCode tears this plugin down. Adding or removing any TUI plugin restarts every plugin, this one
+    // included, so a menu still running must not reopen its dialog from the old instance.
+    let disposed = false
 
     async function fetchEntries(): Promise<Entry[]> {
       const result = (await context.client.config.get({ location: context.location } as never)) as unknown
@@ -285,6 +337,7 @@ export default Plugin.define({
       },
       { id: "permissions", label: "Permissions", kind: "permissions" },
       { id: "models", label: "Models", kind: "models" },
+      { id: "mcp", label: "MCP", kind: "mcp" },
       { id: "plugins", label: "Plugins", kind: "plugins" },
       { id: "restore", label: "Restore", kind: "restore" },
     ]
@@ -336,22 +389,9 @@ export default Plugin.define({
       }
     }
 
-    const listed = (items: string[], limit = 8) =>
-      items.length > limit ? `${items.slice(0, limit).join(", ")} and ${items.length - limit} more` : items.join(", ")
-
-    /** Asks before the first save of a V1 file, which rewrites the whole file as V2. */
-    function confirmConversion(loaded: Loaded) {
-      const name = path.basename(file)
-      const lines = [`Saving rewrites ${name} in the V2 format. What OpenCode applies does not change.`]
-      if (loaded.converted.length) lines.push(`Converted: ${listed(loaded.converted)}.`)
-      if (loaded.dropped.length) lines.push(`Removed, because OpenCode ignores them: ${listed(loaded.dropped)}.`)
-      lines.push("A backup of the current file is kept.")
-      return context.ui.dialog.confirm({ title: `Convert ${name} to V2`, message: lines.join("\n\n"), label: { confirm: "Convert and save" } })
-    }
-
     /**
-     * Applies `edit` to `base` (by default the file as it is now) and writes the whole file. Asks first when the save
-     * converts a V1 file. Returns undefined, after a toast, when nothing was saved.
+     * Applies `edit` to `base` (by default the file as it is now) and writes the whole file, as V2. Returns undefined,
+     * after a toast, when nothing was saved.
      */
     async function saveGlobal(edit: (data: Record<string, unknown>) => void, base?: Loaded) {
       if (!base) {
@@ -363,7 +403,6 @@ export default Plugin.define({
         base = current.loaded
       }
       const converted = converts(base)
-      if (converted && !(await confirmConversion(base))) return undefined
       try {
         const result = await saveFile(base, edit)
         if (converted)
@@ -741,10 +780,9 @@ export default Plugin.define({
 
     /**
      * Every model with a checkbox; checked hides it. Models stay listed after hiding even if the server stops reporting
-     * them. Toggles save against the file as the panel loaded it; a file that still needs converting leaves the
-     * dialog to confirm that first.
+     * them. Toggles save against the file as the panel loaded it.
      */
-    function ModelsPanel(props: { onPick: (action: ModelAction) => void }) {
+    function ModelsPanel() {
       let base = loadGlobal()
       const [hidden, setHidden] = createSignal(base.loaded ? hiddenModels(base.loaded.data) : new Set<string>())
       const names = new Map<string, string | undefined>()
@@ -806,7 +844,6 @@ export default Plugin.define({
           context.ui.toast.show({ message: base.error ?? "Could not read the config", variant: "error" })
           return
         }
-        if (converts(base.loaded)) return props.onPick({ model: key })
         busy = true
         try {
           const saved = await saveGlobal(toggleModel(key, !hidden().has(key)), base.loaded)
@@ -1295,36 +1332,52 @@ export default Plugin.define({
     // A plugin unregisters while it restarts after a save, so the last description seen for each entry is kept.
     const described = new Map<string, Descriptor>()
 
-    function pluginList(): { entries: PluginEntry[]; error?: string } {
+    type Listed = PluginEntry & { file: "cli" | "server" }
+
+    /** TUI plugins from cli.json, then plugins from the global opencode.json, which also loads their TUI parts. */
+    function pluginList(): { entries: Listed[]; errors: { cli?: string; server?: string } } {
       const cli = readCli()
-      const entries = pluginEntries(cli.data, path.dirname(cliFile))
+      const cliEntries = pluginEntries(cli.data, path.dirname(cliFile))
       for (const [url, descriptor] of readRegistry((globalThis as Record<symbol, unknown>)[REGISTRY_KEY])) {
-        const entry = entryFor(entries, url, real)
+        const entry = entryFor(cliEntries, url, real)
         if (entry) described.set(entry.spec, descriptor)
       }
-      return { entries, error: cli.error }
+      const server = loadGlobal()
+      const serverEntries = server.loaded ? pluginEntries(server.loaded.data, path.dirname(file)) : []
+      return {
+        entries: [...cliEntries.map((entry) => ({ ...entry, file: "cli" as const })), ...serverEntries.map((entry) => ({ ...entry, file: "server" as const }))],
+        errors: { cli: cli.error, server: server.error },
+      }
     }
+
+    const fileLabel = (which: "cli" | "server") => (which === "cli" ? "cli.json" : path.basename(file))
 
     const [pluginIndex, setPluginIndex] = createSignal(0)
 
     function PluginsPanel(props: { onPick: (action: PluginAction) => void }) {
-      const { entries, error } = pluginList()
-      if (pluginIndex() >= entries.length) setPluginIndex(0)
-      const move = (delta: number) => entries.length && setPluginIndex((pluginIndex() + delta + entries.length) % entries.length)
-      const choose = (index: number) => {
-        const entry = entries[index]
+      const { entries, errors } = pluginList()
+      // Row 0 adds a plugin; row r is entry r - 1.
+      const count = entries.length + 1
+      if (pluginIndex() >= count) setPluginIndex(0)
+      const move = (delta: number) => setPluginIndex((pluginIndex() + delta + count) % count)
+      const choose = (row: number, remove = false) => {
+        if (row === 0) return remove || props.onPick({ pluginAdd: true })
+        const entry = entries[row - 1]
         if (!entry) return
+        const error = errors[entry.file]
         if (error) {
           context.ui.toast.show({ message: error, variant: "error" })
           return
         }
-        props.onPick({ plugin: { index: entry.index, spec: entry.spec } })
+        const target = { index: entry.index, spec: entry.spec, file: entry.file }
+        props.onPick(remove ? { pluginRemove: target } : { plugin: target })
       }
-      const summary = (entry: PluginEntry) => {
-        const descriptor = described.get(entry.spec)
+      const summary = (entry: Listed) => {
+        if (entry.spec.startsWith("-")) return "turns this plugin off"
+        const descriptor = entry.file === "cli" ? described.get(entry.spec) : undefined
         if (descriptor) return descriptor.title
-        const count = inferFields(entry.options).length
-        return count ? `${count} option${count === 1 ? "" : "s"} set` : "nothing set or registered"
+        const options = inferFields(entry.options).length
+        return options ? `${options} option${options === 1 ? "" : "s"} set` : "nothing set or registered"
       }
 
       context.keymap.layer(() => ({
@@ -1333,52 +1386,70 @@ export default Plugin.define({
           { bind: "up,k", title: "Previous plugin", group: "Plugins", run: () => move(-1) },
           { bind: "down,j", title: "Next plugin", group: "Plugins", run: () => move(1) },
           { bind: "return", title: "Edit options", group: "Plugins", run: () => choose(pluginIndex()) },
+          { bind: "ctrl+n", title: "Add plugin", group: "Plugins", run: () => choose(0) },
+          { bind: "ctrl+d", title: "Remove plugin", group: "Plugins", run: () => choose(pluginIndex(), true) },
         ],
       }))
 
-      return (
-        <box flexDirection="column" marginTop={1}>
-          <text fg={theme.text.muted} wrapMode="none">
-            {cliFile}
+      const Row = (row: { index: number; name: string; detail: string; note?: string; bright?: boolean }) => (
+        <box
+          flexDirection="row"
+          paddingLeft={1}
+          paddingRight={1}
+          backgroundColor={row.index === pluginIndex() ? theme.background.selection : undefined}
+          onMouseUp={() => {
+            setPluginIndex(row.index)
+            choose(row.index)
+          }}
+        >
+          <text fg={theme.text.base} width={28} wrapMode="none">
+            {row.name}
           </text>
-          <Show when={error}>
-            <text marginTop={1} fg={theme.text.feedback.error.base}>
-              {error}
+          <text fg={row.bright ? theme.text.base : theme.text.muted} flexGrow={1} wrapMode="none">
+            {row.detail}
+          </text>
+          <Show when={row.note}>
+            <text fg={theme.text.muted} wrapMode="none">
+              {" "}
+              {row.note}
             </text>
           </Show>
-          <box marginTop={1} flexDirection="column">
-            <Show when={entries.length} fallback={<text fg={theme.text.muted}>No plugins in cli.json</text>}>
-              <For each={entries}>
-                {(entry, i) => (
-                  <box
-                    flexDirection="row"
-                    paddingLeft={1}
-                    paddingRight={1}
-                    backgroundColor={i() === pluginIndex() ? theme.background.selection : undefined}
-                    onMouseUp={() => {
-                      setPluginIndex(i())
-                      choose(i())
-                    }}
-                  >
-                    <text fg={theme.text.base} width={28} wrapMode="none">
-                      {entry.name}
-                    </text>
-                    <text fg={described.has(entry.spec) ? theme.text.base : theme.text.muted} flexGrow={1} wrapMode="none">
-                      {summary(entry)}
-                    </text>
-                  </box>
-                )}
-              </For>
-            </Show>
-          </box>
+        </box>
+      )
+
+      return (
+        <box flexDirection="column" marginTop={1}>
+          <For each={[errors.cli, errors.server].filter(Boolean)}>
+            {(error) => <text fg={theme.text.feedback.error.base}>{error}</text>}
+          </For>
+          <Row index={0} name="+ Add plugin" detail="an npm package, a Git repository, or a local folder" />
+          <For each={entries}>
+            {(entry, i) => (
+              <Row
+                index={i() + 1}
+                name={entry.name}
+                detail={summary(entry)}
+                bright={entry.file === "cli" && described.has(entry.spec)}
+                note={fileLabel(entry.file)}
+              />
+            )}
+          </For>
           <text marginTop={1} fg={theme.text.muted} wrapMode="none">
-            ↑↓ select · enter edit · plugins restart when their options change · ←→ tabs
+            ↑↓ select · enter edit · ctrl+n add · ctrl+d remove · plugins restart when their options change · ←→ tabs
           </text>
         </box>
       )
     }
 
-    const showOption = (field: OptionField, value: unknown) => {
+    const showOption = (field: FormField, value: unknown) => {
+      if (field.type === "group") return `${field.fields.length} settings`
+      if (field.type === "action") return field.description ?? ""
+      if (field.type === "pairs") {
+        const count = value && typeof value === "object" ? Object.keys(value).length : 0
+        return count ? `${count} set: ${Object.keys(value as object).join(", ")}` : "not set"
+      }
+      if (field.type === "command") return Array.isArray(value) ? commandLine(value) : "not set"
+      if (field.secret && typeof value === "string") return mask(value)
       if (field.type === "record") {
         const count = value && typeof value === "object" ? Object.keys(value).length : 0
         return `${count} ${count === 1 ? "entry" : "entries"}`
@@ -1390,12 +1461,13 @@ export default Plugin.define({
       return typeof value === "string" ? value : JSON.stringify(value)
     }
 
-    type OptionAction = { field: OptionField; reset: boolean; index: number }
+    type OptionAction = { field: FormField; reset: boolean; index: number }
 
     function OptionsDialog(props: {
       title: string
       description?: string
-      fields: OptionField[]
+      empty?: string
+      fields: FormField[]
       values: Record<string, unknown>
       prefix: string[]
       index: number
@@ -1403,7 +1475,7 @@ export default Plugin.define({
     }) {
       const [index, setIndex] = createSignal(Math.min(props.index, Math.max(0, props.fields.length - 1)))
       const move = (delta: number) => props.fields.length && setIndex((index() + delta + props.fields.length) % props.fields.length)
-      const value = (field: OptionField) => getPath(props.values, [...props.prefix, ...field.key])
+      const value = (field: FormField) => getPath(props.values, [...props.prefix, ...field.key])
       const pick = (reset: boolean) => {
         const field = props.fields[index()]
         if (field) props.onPick({ field, reset, index: index() })
@@ -1434,7 +1506,7 @@ export default Plugin.define({
             {(line) => <text fg={theme.text.muted}>{line}</text>}
           </For>
           <box marginTop={1} flexDirection="column">
-            <Show when={props.fields.length} fallback={<text fg={theme.text.muted}>No options are set or registered for this plugin.</text>}>
+            <Show when={props.fields.length} fallback={<text fg={theme.text.muted}>{props.empty ?? "No options are set or registered for this plugin."}</text>}>
               <For each={props.fields}>
                 {(field, i) => (
                   <box
@@ -1482,17 +1554,20 @@ export default Plugin.define({
     }
 
     /** The entry as it is in the file now, or undefined (with a toast) when it moved or the file is unreadable. */
-    function currentEntry(target: { index: number; spec: string }) {
-      const { entries, error } = pluginList()
-      const entry = entries.find((item) => item.index === target.index && item.spec === target.spec)
+    function currentEntry(target: PluginTarget) {
+      const { entries, errors } = pluginList()
+      const error = errors[target.file]
+      const entry = entries.find((item) => item.file === target.file && item.index === target.index && item.spec === target.spec)
       if (error || !entry)
         context.ui.toast.show({ message: error ?? "The plugin list changed; reopen it and try again", variant: "error" })
       return error ? undefined : entry
     }
 
-    async function writeOption(target: { index: number; spec: string }, key: string[], value: unknown, keep?: string[]) {
+    /** Applies `edit` to the file holding `target`: cli.json, or the global opencode.json through the V2 save. */
+    async function writePluginFile(target: PluginTarget, edit: (data: Record<string, unknown>) => void) {
+      if (target.file === "server") return Boolean(await saveGlobal(edit))
       try {
-        await updateJsonFile(cliFile, (data) => setPluginOption(data, target.index, target.spec, key, value, keep))
+        await updateJsonFile(cliFile, edit)
         return true
       } catch (error) {
         const message = error instanceof ConfigWriteError ? error.message : `Save failed: ${String(error)}`
@@ -1501,35 +1576,78 @@ export default Plugin.define({
       }
     }
 
-    async function editPlugin(target: { index: number; spec: string }) {
+    /**
+     * Writes a change to a plugin list. OpenCode restarts every TUI plugin when it sees the change, possibly before the
+     * write returns, so the note asking the next instance to reopen the Plugins tab is left first.
+     */
+    async function writePluginList(target: PluginTarget, edit: (data: Record<string, unknown>) => void, reopenAt: number) {
+      const store = globalThis as Record<symbol, unknown>
+      const note: Reopen = { tab: "plugins", index: reopenAt }
+      store[REOPEN_KEY] = note
+      const saved = await writePluginFile(target, edit)
+      if (!saved) delete store[REOPEN_KEY]
+      // Without a restart the note would reopen /config on some later, unrelated reload.
+      else
+        setTimeout(() => {
+          if (store[REOPEN_KEY] === note) delete store[REOPEN_KEY]
+        }, 10_000)
+      return saved
+    }
+
+    async function writeOption(target: PluginTarget, key: string[], value: unknown, keep?: string[]) {
+      return writePluginFile(target, (data) => setPluginOption(data, target.index, target.spec, key, value, keep))
+    }
+
+    async function removePluginEntry(target: PluginTarget) {
+      const ok = await context.ui.dialog.confirm({
+        title: "Remove plugin",
+        message: `Remove ${target.spec} from ${fileLabel(target.file)}? A backup is kept.`,
+        label: { confirm: "Remove" },
+      })
+      if (!ok) return false
+      const saved = await writePluginList(target, (data) => removePlugin(data, target.index, target.spec), Math.max(0, pluginIndex() - 1))
+      return saved
+    }
+
+    /** Returns true when the plugin was removed. */
+    async function editPlugin(target: PluginTarget): Promise<boolean> {
       let index = 0
       while (true) {
+        if (disposed) return true
         const entry = currentEntry(target)
-        if (!entry) return
-        const descriptor = described.get(entry.spec)
-        const fields = descriptor?.options ?? inferFields(entry.options)
+        if (!entry) return false
+        const where = fileLabel(target.file)
+        // Only TUI plugins listed in cli.json can describe their options here.
+        const descriptor = target.file === "cli" ? described.get(entry.spec) : undefined
+        const fields: FormField[] = entry.spec.startsWith("-") ? [] : (descriptor?.options ?? inferFields(entry.options))
+        const remove: ActionField = { type: "action", key: [], label: "Remove plugin", description: "asks first; a backup is kept", run: () => removePluginEntry(target) }
         const action = await showOptions({
           title: descriptor?.title ?? entry.name,
           description: [
-            fields.length ? "Read from cli.json. Settings can be updated here." : "Read from cli.json.",
+            fields.length ? `Read from ${where}. Settings can be updated here.` : `Read from ${where}.`,
             descriptor?.description,
             !descriptor && fields.length ? "This plugin doesn't register its settings, so only options already set are shown." : undefined,
+            !descriptor && !fields.length ? "No options are set or registered for this plugin." : undefined,
           ]
             .filter(Boolean)
             .join("\n"),
-          fields,
+          fields: [...fields, remove],
           values: entry.options ?? {},
           prefix: [],
           index,
         })
-        if (!action) return
+        if (!action) return false
         index = action.index
-        if (action.field.type === "record") await editRecord(target, action.field)
-        else await editOption(target, action.field, [], entry.options ?? {}, action.reset)
+        const field = action.field
+        if (field.type === "action") {
+          if (!action.reset && (await field.run())) return true
+        } else if (field.type === "record") await editRecord(target, field)
+        else if (field.type !== "group" && field.type !== "pairs" && field.type !== "command")
+          await editOption(target, field as ValueField, [], entry.options ?? {}, action.reset)
       }
     }
 
-    async function editRecord(target: { index: number; spec: string }, field: RecordField) {
+    async function editRecord(target: PluginTarget, field: RecordField) {
       const asField: Field = { id: field.key.join("."), label: field.label, keys: [], kind: "list", hint: field.description }
       let index = 0
       while (true) {
@@ -1567,7 +1685,7 @@ export default Plugin.define({
       }
     }
 
-    async function editRecordEntry(target: { index: number; spec: string }, field: RecordField, name: string) {
+    async function editRecordEntry(target: PluginTarget, field: RecordField, name: string) {
       let index = 0
       while (true) {
         const entry = currentEntry(target)
@@ -1587,7 +1705,7 @@ export default Plugin.define({
     }
 
     async function editOption(
-      target: { index: number; spec: string },
+      target: PluginTarget,
       field: ValueField,
       prefix: string[],
       options: Record<string, unknown>,
@@ -1596,14 +1714,20 @@ export default Plugin.define({
       keepEmpty = false,
     ) {
       const key = [...prefix, ...field.key]
-      const value = getPath(options, key)
+      const write = (next: unknown) => writeOption(target, key, next, keepEmpty ? prefix : undefined)
+      await editValue(field, getPath(options, key), write, reset, fileLabel(target.file))
+    }
+
+    /** Edits one form value. `write` saves the new value, or clears it with undefined. */
+    async function editValue(field: FormField, value: unknown, write: (next: unknown) => Promise<unknown>, reset: boolean, fileName: string) {
+      if (field.type === "group" || field.type === "record" || field.type === "action") return
       if (field.readonly) {
-        context.ui.toast.show({ message: `${field.label} has a value this dialog does not edit; change it in cli.json`, variant: "warning" })
+        context.ui.toast.show({ message: `${field.label} has a value this dialog does not edit; change it in ${fileName}`, variant: "warning" })
         return
       }
-      const write = (next: unknown) => writeOption(target, key, next, keepEmpty ? prefix : undefined)
       if (reset) {
-        if (value !== undefined) await write(undefined)
+        if (field.required) context.ui.toast.show({ message: `${field.label} is required`, variant: "warning" })
+        else if (value !== undefined) await write(undefined)
         return
       }
       const hint = [field.description, field.default === undefined ? undefined : `Default: ${JSON.stringify(field.default)}`]
@@ -1622,7 +1746,7 @@ export default Plugin.define({
           const choice = await context.ui.dialog.select<string>({
             title: field.label,
             current: value === undefined ? UNSET : String(value),
-            options: [{ title: "Not set", value: UNSET, description: hint || "Remove from cli.json" }, ...options],
+            options: [{ title: "Not set", value: UNSET, description: hint || `Remove from ${fileName}` }, ...options],
           })
           if (choice === undefined) return
           const next = choice === UNSET ? undefined : field.type === "boolean" ? choice === "true" : choice
@@ -1631,28 +1755,860 @@ export default Plugin.define({
         }
         case "list":
           return void (await editList(
-            { id: key.join("."), label: field.label, keys: [], kind: "list", hint: field.description },
+            { id: field.key.join("."), label: field.label, keys: [], kind: "list", hint: field.description },
             Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [],
             (next) => write(next),
           ))
-        case "number":
-        case "string": {
+        case "pairs":
+          return editPairs(field, value, write)
+        case "command": {
           const input = await context.ui.dialog.prompt({
             title: field.label,
-            description: `${hint ? `${hint}. ` : ""}Leave blank to clear.`,
-            value: value === undefined ? "" : String(value),
+            description: hint || "The program and its arguments. Quote arguments that contain spaces.",
+            value: Array.isArray(value) ? commandLine(value) : "",
           })
           if (input === undefined) return
+          const next = splitCommand(input)
+          if (!next.length) {
+            context.ui.toast.show({ message: `${field.label} is required`, variant: "warning" })
+            return
+          }
+          if (JSON.stringify(next) !== JSON.stringify(value)) await write(next)
+          return
+        }
+        case "number":
+        case "string": {
+          // Secrets are not put back on screen; blank keeps them, and ctrl+r clears.
+          const hidden = field.secret && typeof value === "string"
+          const input = await context.ui.dialog.prompt({
+            title: field.label,
+            description: hidden
+              ? `${hint ? `${hint}. ` : ""}Leave blank to keep the current value.`
+              : `${hint ? `${hint}. ` : ""}${field.required ? "Required." : "Leave blank to clear."}`,
+            value: value === undefined || hidden ? "" : String(value),
+          })
+          if (input === undefined || (hidden && !input.trim())) return
           const next = field.type === "number" ? parseNumber(field, input) : input.trim() || undefined
           if (next === "invalid") {
             const range = field.type === "number" && (field.min !== undefined || field.max !== undefined) ? ` (${field.min ?? "any"} to ${field.max ?? "any"})` : ""
             context.ui.toast.show({ message: `Not a valid number${range}: ${input}`, variant: "error" })
             return
           }
+          if (next === undefined && field.required) {
+            context.ui.toast.show({ message: `${field.label} is required`, variant: "warning" })
+            return
+          }
           if (next !== value) await write(next)
           return
         }
       }
+    }
+
+    /** Name and value pairs such as environment variables or headers. Values are masked unless they are references. */
+    async function editPairs(field: PairsField, value: unknown, write: (next: unknown) => Promise<unknown>) {
+      let current = { ...(value && typeof value === "object" ? (value as Record<string, string>) : {}) }
+      const asField: Field = { id: field.key.join("."), label: field.label, keys: [], kind: "list", hint: field.description }
+      const save = async (next: Record<string, string>) => {
+        const saved = await write(Object.keys(next).length ? next : undefined)
+        if (saved) current = next
+      }
+      let index = 0
+      while (true) {
+        const names = Object.keys(current)
+        const action = await showList(asField, names.map((name) => `${name} = ${mask(current[name])}`), index)
+        if (!action) return
+        index = action.index
+        if (action.type === "remove") {
+          if (index < names.length) {
+            const { [names[index]]: _removed, ...rest } = current
+            await save(rest)
+          }
+          continue
+        }
+        let name = names[index]
+        if (name === undefined) {
+          name = (await context.ui.dialog.prompt({ title: `Add ${field.label.toLowerCase()}`, description: "Name" }))?.trim() ?? ""
+          if (!name) continue
+          if (name in current) {
+            context.ui.toast.show({ message: `${name} already exists`, variant: "warning" })
+            continue
+          }
+        }
+        const existing = current[name]
+        const input = await context.ui.dialog.prompt({
+          title: name,
+          description:
+            existing === undefined
+              ? "Value. {env:VAR} reads it from the environment, which keeps secrets out of the file."
+              : "New value, or blank to keep the current one. {env:VAR} reads it from the environment.",
+        })
+        if (input === undefined || (!input && existing !== undefined)) continue
+        if (looksSecret(name, input))
+          context.ui.toast.show({ message: `${name} looks like a secret written into the file; {env:VAR} keeps it out`, variant: "warning" })
+        await save({ ...current, [name]: input })
+      }
+    }
+
+    // ---- Adding a plugin ----
+
+    type PluginDraft = {
+      spec: string
+      kind: Kind
+      parts?: Parts
+      target?: Target
+      errors: string[]
+      warnings: string[]
+    }
+
+    /** The package manifest from `npm view`, with the user's npm settings, so a private registry in .npmrc is used. */
+    async function npmManifest(spec: string): Promise<{ manifest?: { exports?: unknown; main?: unknown }; error?: string }> {
+      try {
+        const { stdout } = await execFileAsync("npm", ["view", spec, "name", "exports", "main", "--json"], { timeout: 30_000, maxBuffer: 16 * 1024 * 1024 })
+        const manifest = parseNpmView(stdout)
+        return manifest ? { manifest } : { error: "npm view returned something unreadable" }
+      } catch (error) {
+        const text = String((error as { stderr?: unknown }).stderr ?? (error as Error).message ?? error)
+        if (/E404|404 Not Found/.test(text)) return { error: `${spec} was not found on the npm registry` }
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return { error: "npm is not on PATH, so the package could not be looked up" }
+        return { error: `npm view failed: ${text.split("\n").find((line) => line.trim()) ?? "unknown error"}` }
+      }
+    }
+
+    async function inspectPlugin(input: string): Promise<PluginDraft | undefined> {
+      let spec = input.trim()
+      const kind = specKind(spec)
+      if (!kind) {
+        context.ui.toast.show({ message: "Not a package name, Git repository or local path", variant: "error" })
+        return undefined
+      }
+      if (kind === "local") {
+        // Relative paths in a config resolve from the config's folder, so a path typed here is saved absolute.
+        const base = location().directory ?? process.cwd()
+        if (spec.startsWith("./") || spec.startsWith("../")) spec = path.resolve(base, spec)
+        return { spec, ...inspectLocal(spec, base) }
+      }
+      if (kind === "git") {
+        const choice = await context.ui.dialog.select<string>({
+          title: "What kind of plugin is it?",
+          options: [
+            { value: "tui", title: "TUI only", description: "Saved in cli.json" },
+            { value: "server", title: "Server, or server and TUI", description: `Saved in ${path.basename(file)}` },
+          ],
+        })
+        if (!choice) return undefined
+        return {
+          spec,
+          kind,
+          target: choice as Target,
+          errors: [],
+          warnings: ["A Git package cannot be inspected before OpenCode installs it, so its kind is what you picked"],
+        }
+      }
+      // Keeps a dialog on screen while npm runs; esc cancels.
+      let cancelled = false
+      context.ui.dialog.show(
+        () => (
+          <box flexDirection="column" paddingLeft={2} paddingRight={2} paddingTop={1} paddingBottom={1}>
+            <text fg={theme.text.base}>
+              <b>Add plugin</b>
+            </text>
+            <text marginTop={1} fg={theme.text.muted}>
+              Looking up {spec} with npm…
+            </text>
+            <text marginTop={1} fg={theme.text.muted}>
+              esc cancel
+            </text>
+          </box>
+        ),
+        () => (cancelled = true),
+      )
+      const { manifest, error } = await npmManifest(spec)
+      if (cancelled) return undefined
+      if (!manifest) return { spec, kind, errors: [error ?? "Could not look up the package"], warnings: [] }
+      const parts = partsFromManifest(manifest)
+      const target = targetOf(parts)
+      return { spec, kind, parts, target, errors: target ? [] : ["The package has no ./tui or ./server export and no main file"], warnings: [] }
+    }
+
+    /** Duplicates and replacements across both files, added to the draft's own checks. */
+    function pluginChecks(draft: PluginDraft) {
+      const errors = [...draft.errors]
+      const warnings = [...draft.warnings]
+      let replaces: string | undefined
+      const cli = readCli()
+      const server = loadGlobal()
+      const files = { cli: cli.data, server: server.loaded?.data ?? {} }
+      const into = draft.target === "tui" ? "cli" : draft.target
+      for (const which of ["cli", "server"] as const) {
+        const found = findPlugin(files[which], draft.spec, path.dirname(file))
+        if (!found) continue
+        if (found.same) errors.push(`Already listed in ${fileLabel(which)}${found.spec === draft.spec ? "" : ` as ${found.spec}`}`)
+        else if (which === into) replaces = found.spec
+        else warnings.push(`${found.spec} is also listed in ${fileLabel(which)}`)
+      }
+      const error = into ? (into === "cli" ? cli.error : server.error) : undefined
+      if (error) errors.push(error)
+      return { errors, warnings, replaces }
+    }
+
+    function PluginReview(props: { draft: PluginDraft; onPick: (save: boolean) => void }) {
+      const { draft } = props
+      const checks = pluginChecks(draft)
+      const parts = draft.parts
+      const found = parts ? [parts.server && "server", parts.tui && "TUI", parts.gui && "GUI"].filter(Boolean).join(", ") || "none" : "not inspected"
+      const lines: [string, string][] = [
+        ["Plugin", draft.spec],
+        ["Source", draft.kind === "npm" ? "npm package" : draft.kind === "git" ? "Git repository" : "local folder"],
+        ["Parts", found],
+        ["Saved in", draft.target ? (draft.target === "tui" ? "cli.json" : path.basename(file)) : "nowhere; see below"],
+      ]
+      if (checks.replaces) lines.push(["Replaces", `${checks.replaces}, keeping its options`])
+
+      context.keymap.layer(() => ({
+        mode: "modal",
+        commands: [{ bind: "return", title: "Save", group: "Add plugin", run: () => props.onPick(true) }],
+      }))
+
+      return (
+        <box flexDirection="column" paddingLeft={2} paddingRight={2} paddingTop={1} paddingBottom={1}>
+          <box flexDirection="row">
+            <text fg={theme.text.base}>
+              <b>Add plugin</b>
+            </text>
+            <box flexGrow={1} />
+            <text fg={theme.text.muted} flexShrink={0} onMouseUp={() => context.ui.dialog.clear()}>
+              esc
+            </text>
+          </box>
+          <box marginTop={1} flexDirection="column">
+            <For each={lines}>
+              {([label, value]) => (
+                <box flexDirection="row" paddingLeft={1}>
+                  <text fg={theme.text.muted} width={14} wrapMode="none">
+                    {label}
+                  </text>
+                  <text fg={theme.text.base} flexGrow={1} wrapMode="none">
+                    {value}
+                  </text>
+                </box>
+              )}
+            </For>
+          </box>
+          <box marginTop={1} flexDirection="column">
+            <For each={checks.errors}>{(line) => <text fg={theme.text.feedback.error.base}>✗ {line}</text>}</For>
+            <For each={checks.warnings}>{(line) => <text fg={theme.text.feedback.warning.base}>! {line}</text>}</For>
+            <Show when={!checks.errors.length && !checks.warnings.length}>
+              <text fg={theme.text.feedback.success.base}>No problems found</text>
+            </Show>
+          </box>
+          <text marginTop={1} fg={theme.text.muted} wrapMode="none">
+            enter save · esc cancel · OpenCode installs packages itself when it reloads the config
+          </text>
+        </box>
+      )
+    }
+
+    /** Returns true when a plugin was added. */
+    async function addPluginEntry(): Promise<boolean> {
+      const input = await context.ui.dialog.prompt({
+        title: "Add plugin",
+        description: "An npm package (opencode-foo, @scope/foo@1.2), a Git repository (github:owner/repo), or a local folder (~/code/my-plugin)",
+      })
+      if (!input?.trim()) return false
+      const draft = await inspectPlugin(input)
+      if (!draft) return false
+      const save = await new Promise<boolean>((resolve) => {
+        let settled = false
+        const done = (value: boolean) => {
+          if (settled) return
+          settled = true
+          resolve(value)
+        }
+        context.ui.dialog.show(
+          () => <PluginReview draft={draft} onPick={done} />,
+          () => done(false),
+        )
+        context.ui.dialog.set({ size: "large" })
+      })
+      if (!save) return false
+      const checks = pluginChecks(draft)
+      if (checks.errors.length || !draft.target) {
+        context.ui.toast.show({ message: checks.errors.join("; ") || "Nothing to save", variant: "error" })
+        return false
+      }
+      const where = draft.target === "tui" ? "cli" : "server"
+      const saved = await writePluginList({ index: -1, spec: draft.spec, file: where }, (data) => addPlugin(data, draft.spec, path.dirname(file)), pluginIndex())
+      return saved
+    }
+
+    // ---- MCP servers ----
+
+    type McpAction = { mcp: "add" | "timeout" } | { mcp: "edit" | "remove"; name: string }
+
+    const TIMEOUT_FIELDS: FormField[] = [
+      { type: "number", key: ["startup"], label: "Startup timeout", min: 1, description: "Milliseconds to start and initialize a server" },
+      { type: "number", key: ["catalog"], label: "Catalog timeout", min: 1, description: "Milliseconds to wait for tools/list and prompts/list" },
+      { type: "number", key: ["execution"], label: "Execution timeout", min: 1, description: "Milliseconds to wait for a tool or prompt call" },
+    ]
+
+    /** The form for one server: the usual settings first, the rest under Advanced. */
+    function serverFields(server: Server): FormField[] {
+      const timeouts = TIMEOUT_FIELDS.map((field) => ({ ...field, key: ["timeout", ...field.key] }) as FormField)
+      const common: FormField[] =
+        server.type === "local"
+          ? [
+              { type: "command", key: ["command"], label: "Command", required: true },
+              { type: "string", key: ["cwd"], label: "Working directory", description: "Relative paths resolve from the workspace" },
+              { type: "pairs", key: ["environment"], label: "Environment" },
+            ]
+          : [
+              { type: "string", key: ["url"], label: "URL", required: true },
+              { type: "pairs", key: ["headers"], label: "Headers" },
+            ]
+      const oauthOff = server.type === "remote" && server.oauth === false
+      const oauth: FormField[] =
+        server.type === "remote"
+          ? [
+              { type: "string", key: ["identity"], label: "Identity", description: "An entry in identities whose token is sent instead of OAuth" },
+              ...(
+                [
+                  { type: "string", key: ["oauth", "client_id"], label: "OAuth client ID" },
+                  { type: "string", key: ["oauth", "client_secret"], label: "OAuth client secret", secret: true },
+                  { type: "string", key: ["oauth", "scope"], label: "OAuth scope" },
+                  { type: "number", key: ["oauth", "callback_port"], label: "OAuth callback port", min: 1, max: 65535 },
+                  { type: "string", key: ["oauth", "redirect_uri"], label: "OAuth redirect URI" },
+                  { type: "string", key: ["oauth", "auth_server_metadata_url"], label: "OAuth metadata URL" },
+                ] as FormField[]
+              ).map((field) => ({ ...field, readonly: oauthOff }) as FormField),
+            ]
+          : []
+      const advanced: FormField[] = [
+        {
+          type: "choice",
+          key: ["protocol"],
+          label: "Protocol",
+          default: "auto",
+          options: [
+            { value: "auto", description: "Try 2026-07-28, fall back to legacy" },
+            { value: "legacy", description: "Revisions up to 2025-11-25" },
+            { value: "2026-07-28", description: "Require the 2026-07-28 revision" },
+          ],
+        },
+        {
+          type: "boolean",
+          key: ["pool"],
+          label: "Share connection",
+          default: server.type === "remote",
+          description: "One connection across directories that configure it the same way",
+        },
+        { type: "boolean", key: ["codemode"], label: "Code Mode", default: true, description: "Expose the tools through Code Mode" },
+        ...oauth,
+      ]
+      return [...common, ...timeouts, { type: "group", key: [], label: "Advanced", fields: advanced }]
+    }
+
+    const checks = (): Checks => ({
+      which: (command) => {
+        const bun = (globalThis as { Bun?: { which: (name: string) => string | null } }).Bun
+        if (bun) return bun.which(command) !== null
+        return (process.env.PATH ?? "").split(path.delimiter).some((dir) => dir && existsSync(path.join(dir, command)))
+      },
+      exists: existsSync,
+      env: process.env,
+    })
+
+    /** Servers set by other layers, which this dialog shows but does not edit. */
+    function otherServers(): { name: string; server: Server; source: string }[] {
+      const result = new Map<string, { name: string; server: Server; source: string }>()
+      for (const entry of entries()) {
+        if (entry.type !== "document" || samePath(entry.path, file)) continue
+        const source = entry.path ? path.relative(location().directory ?? "", entry.path) || entry.path : "managed"
+        for (const [name, server] of Object.entries(serversOf((entry.info ?? {}) as Record<string, unknown>)))
+          result.set(name, { name, server, source })
+      }
+      return [...result.values()]
+    }
+
+    const serverTarget = (server: Server) =>
+      server.type === "local" ? commandLine(server.command ?? []) : String(server.url ?? "")
+
+    const [mcpIndex, setMcpIndex] = createSignal(0)
+
+    function McpPanel(props: { onPick: (action: McpAction) => void }) {
+      const raw = loadGlobal()
+      const own = Object.entries(raw.loaded ? serversOf(raw.loaded.data) : {}).sort(([a], [b]) => a.localeCompare(b))
+      const others = otherServers().filter((item) => !own.some(([name]) => name === item.name))
+      const timeout = raw.loaded ? getPath(raw.loaded.data, ["mcp", "timeout"]) : undefined
+      // Row 0 adds a server, row 1 is the shared timeout, then this file's servers, then other layers'.
+      const count = 2 + own.length + others.length
+      if (mcpIndex() >= count) setMcpIndex(0)
+      const move = (delta: number) => setMcpIndex((mcpIndex() + delta + count) % count)
+      const choose = (row: number, remove = false) => {
+        if (!raw.loaded) {
+          context.ui.toast.show({ message: raw.error ?? "Could not read the config", variant: "error" })
+          return
+        }
+        if (row === 0) return remove || props.onPick({ mcp: "add" })
+        if (row === 1) return remove || props.onPick({ mcp: "timeout" })
+        const mine = own[row - 2]
+        if (mine) return props.onPick({ mcp: remove ? "remove" : "edit", name: mine[0] })
+        const other = others[row - 2 - own.length]
+        if (other)
+          context.ui.toast.show({ message: `${other.name} is set in ${other.source}; change it there`, variant: "warning" })
+      }
+      const timeoutSummary = () => {
+        if (!timeout || typeof timeout !== "object") return "defaults"
+        const parts = Object.entries(timeout as Record<string, unknown>).map(([key, value]) => `${key} ${value}ms`)
+        return parts.length ? parts.join(", ") : "defaults"
+      }
+
+      context.keymap.layer(() => ({
+        mode: "modal",
+        commands: [
+          { bind: "up,k", title: "Previous server", group: "MCP", run: () => move(-1) },
+          { bind: "down,j", title: "Next server", group: "MCP", run: () => move(1) },
+          { bind: "return", title: "Edit server", group: "MCP", run: () => choose(mcpIndex()) },
+          { bind: "ctrl+n", title: "Add server", group: "MCP", run: () => choose(0) },
+          { bind: "ctrl+d", title: "Remove server", group: "MCP", run: () => choose(mcpIndex(), true) },
+        ],
+      }))
+
+      const Row = (row: { index: number; name: string; detail: string; muted?: boolean; note?: string }) => (
+        <box
+          flexDirection="row"
+          paddingLeft={1}
+          paddingRight={1}
+          backgroundColor={row.index === mcpIndex() ? theme.background.selection : undefined}
+          onMouseUp={() => {
+            setMcpIndex(row.index)
+            choose(row.index)
+          }}
+        >
+          <text fg={row.muted ? theme.text.muted : theme.text.base} width={28} wrapMode="none">
+            {row.name}
+          </text>
+          <text fg={theme.text.muted} flexGrow={1} wrapMode="none">
+            {row.detail}
+          </text>
+          <Show when={row.note}>
+            <text fg={theme.text.feedback.warning.base} wrapMode="none">
+              {" "}
+              {row.note}
+            </text>
+          </Show>
+        </box>
+      )
+
+      return (
+        <box flexDirection="column" marginTop={1}>
+          <Show when={raw.error}>
+            <text fg={theme.text.feedback.error.base}>{raw.error}</text>
+          </Show>
+          <Row index={0} name="+ Add server" detail="paste a config snippet, or enter a command or URL" />
+          <Row index={1} name="Timeout (all servers)" detail={timeoutSummary()} />
+          <For each={own}>
+            {([name, server], i) => (
+              <Row index={2 + i()} name={name} detail={`${server.type} · ${serverTarget(server)}`} note={server.disabled ? "disabled" : undefined} />
+            )}
+          </For>
+          <For each={others}>
+            {(item, i) => (
+              <Row index={2 + own.length + i()} name={item.name} detail={`${item.server.type} · ${serverTarget(item.server)}`} muted note={item.source} />
+            )}
+          </For>
+          <text marginTop={1} fg={theme.text.muted} wrapMode="none">
+            ↑↓ select · enter edit · ctrl+n add · ctrl+d remove · on/off and status are in the MCP list · ←→ tabs
+          </text>
+        </box>
+      )
+    }
+
+    /** Problems with a server as it would be saved. Existing names other than `name` count as taken. */
+    function checkDraft(name: string, server: Server, taken: Set<string>) {
+      return checkServer(name, server, taken, checks())
+    }
+
+    /** Saves one value of a saved server after checking the result. */
+    async function writeServerValue(name: string, server: Server, key: string[], value: unknown) {
+      const next = structuredClone(server) as Record<string, unknown>
+      setPath(next, key, value)
+      const report = checkDraft(name, next as Server, new Set())
+      if (report.errors.length) {
+        context.ui.toast.show({ message: report.errors.join("; "), variant: "error" })
+        return false
+      }
+      const saved = await saveGlobal((data) => setServerValue(data, name, server.type, key, value))
+      if (saved && report.warnings.length) context.ui.toast.show({ message: report.warnings.join("; "), variant: "warning" })
+      return Boolean(saved)
+    }
+
+    /** A form over `values`, looping until closed. Groups open as their own form. */
+    async function runForm(options: {
+      title: string
+      description?: string
+      fields: () => FormField[] | undefined
+      values: () => Record<string, unknown> | undefined
+      write: (key: string[], value: unknown) => Promise<boolean>
+      fileName: string
+    }) {
+      let index = 0
+      while (true) {
+        const fields = options.fields()
+        const values = options.values()
+        if (!fields || !values) return
+        const action = await showOptions({ title: options.title, description: options.description, fields, values, prefix: [], index })
+        if (!action) return
+        index = action.index
+        const field = action.field
+        if (field.type === "group") {
+          await runForm({ ...options, title: `${options.title}: ${field.label}`, description: field.description, fields: () => (options.fields() ? field.fields : undefined) })
+          continue
+        }
+        if (field.type === "record") continue
+        if (field.type === "action") {
+          if (!action.reset && (await field.run())) return
+          continue
+        }
+        await editValue(field, getPath(values, field.key), (next) => options.write(field.key, next), action.reset, options.fileName)
+      }
+    }
+
+    async function editServer(name: string) {
+      const current = () => {
+        const { loaded, error } = loadGlobal()
+        const server = loaded ? serversOf(loaded.data)[name] : undefined
+        if (!server) context.ui.toast.show({ message: error ?? `${name} is no longer in ${path.basename(file)}`, variant: "error" })
+        return server
+      }
+      let server = current()
+      await runForm({
+        title: name,
+        description: `${server?.type === "local" ? "Local" : "Remote"} server, read from ${path.basename(file)}.`,
+        fields: () =>
+          server
+            ? [...serverFields(server), { type: "action", key: [], label: "Remove server", description: "asks first; a backup is kept", run: () => removeMcpServer(name) }]
+            : undefined,
+        values: () => (server = current()) as Record<string, unknown> | undefined,
+        write: (key, value) => (server ? writeServerValue(name, server, key, value) : Promise.resolve(false)),
+        fileName: path.basename(file),
+      })
+    }
+
+    async function editTimeout() {
+      await runForm({
+        title: "MCP timeout",
+        description: "Applies to every server that does not set its own.",
+        fields: () => TIMEOUT_FIELDS,
+        values: () => {
+          const { loaded } = loadGlobal()
+          const value = loaded ? getPath(loaded.data, ["mcp", "timeout"]) : undefined
+          return loaded ? ((value && typeof value === "object" ? value : {}) as Record<string, unknown>) : undefined
+        },
+        write: async (key, value) => Boolean(await saveGlobal((data) => setPath(data, ["mcp", "timeout", ...key], value))),
+        fileName: path.basename(file),
+      })
+    }
+
+    async function removeMcpServer(name: string) {
+      const ok = await context.ui.dialog.confirm({
+        title: "Remove server",
+        message: `Remove ${name} from ${path.basename(file)}? A backup is kept, so this can be undone from the Restore tab.`,
+        label: { confirm: "Remove" },
+      })
+      if (!ok) return false
+      const saved = await saveGlobal((data) => removeServer(data, name))
+      if (saved) context.ui.toast.show({ message: `Removed ${name}`, variant: "success" })
+      return Boolean(saved)
+    }
+
+    type Draft = { name: string; server: Server; ignored: string[]; test?: { ok: boolean; message: string } }
+    type ReviewAction = "edit" | "rename" | "test" | "save"
+
+    /** Connects the server for this session only, under a separate name, then removes it. Nothing is written. */
+    async function testServer(draft: Draft): Promise<{ ok: boolean; message: string }> {
+      const client = context.client as unknown as {
+        experimental: { mcp: { add: (input: unknown) => Promise<unknown>; remove: (input: unknown) => Promise<unknown> } }
+        mcp: { list: (input: unknown) => Promise<unknown> }
+      }
+      const name = `opencode-config-test-${draft.name}`.replace(/[^A-Za-z0-9_-]/g, "-")
+      const { disabled: _disabled, ...config } = resolveEnv(draft.server, process.env)
+      const unwrap = (value: unknown) => {
+        const data = Array.isArray(value) ? value : (value as { data?: unknown })?.data
+        return (Array.isArray(data) ? data : []) as { name: string; status: { status: string; error?: string } }[]
+      }
+      try {
+        await client.experimental.mcp.add({ server: name, location: context.location, config })
+        for (let attempt = 0; attempt < 60; attempt++) {
+          const status = unwrap(await client.mcp.list({ location: context.location })).find((item) => item.name === name)?.status
+          if (status && status.status !== "pending") {
+            if (status.status === "connected") return { ok: true, message: "Connected" }
+            if (status.status === "needs_auth") return { ok: true, message: `Reached the server; it needs sign-in (${status.error ?? "OAuth"})` }
+            return { ok: false, message: status.error ? `Failed: ${status.error}` : `Status: ${status.status}` }
+          }
+          await new Promise((resolve) => setTimeout(resolve, 500))
+        }
+        return { ok: false, message: "Still connecting after 30 seconds" }
+      } catch (error) {
+        return { ok: false, message: `Test failed: ${error instanceof Error ? error.message : String(error)}` }
+      } finally {
+        await client.experimental.mcp.remove({ server: name, location: context.location }).catch(() => undefined)
+      }
+    }
+
+    function ReviewDialog(props: { draft: Draft; taken: Set<string>; onPick: (action: ReviewAction) => void }) {
+      const { draft } = props
+      const report = checkDraft(draft.name, draft.server, props.taken)
+      const server = draft.server
+      const lines: [string, string][] = [
+        ["Name", draft.name],
+        ["Type", server.type],
+        server.type === "local" ? ["Command", commandLine(server.command)] : ["URL", server.url],
+      ]
+      if (server.type === "local" && server.cwd) lines.push(["Working directory", server.cwd])
+      const pairs = server.type === "local" ? server.environment : server.headers
+      for (const [key, value] of Object.entries(pairs ?? {})) lines.push([server.type === "local" ? `env ${key}` : `header ${key}`, mask(value)])
+      if (server.timeout) lines.push(["Timeout", Object.entries(server.timeout).map(([key, value]) => `${key} ${value}ms`).join(", ")])
+      if (server.disabled) lines.push(["Disabled", "yes"])
+
+      context.keymap.layer(() => ({
+        mode: "modal",
+        commands: [
+          { bind: "return", title: "Save", group: "Add server", run: () => props.onPick("save") },
+          { bind: "ctrl+o", title: "Edit settings", group: "Add server", run: () => props.onPick("edit") },
+          { bind: "ctrl+e", title: "Rename", group: "Add server", run: () => props.onPick("rename") },
+          { bind: "ctrl+t", title: "Test connection", group: "Add server", run: () => props.onPick("test") },
+        ],
+      }))
+
+      return (
+        <box flexDirection="column" paddingLeft={2} paddingRight={2} paddingTop={1} paddingBottom={1}>
+          <box flexDirection="row">
+            <text fg={theme.text.base}>
+              <b>Add MCP server</b>
+            </text>
+            <box flexGrow={1} />
+            <text fg={theme.text.muted} flexShrink={0} onMouseUp={() => context.ui.dialog.clear()}>
+              esc
+            </text>
+          </box>
+          <box marginTop={1} flexDirection="column">
+            <For each={lines}>
+              {([label, value]) => (
+                <box flexDirection="row" paddingLeft={1}>
+                  <text fg={theme.text.muted} width={22} wrapMode="none">
+                    {label}
+                  </text>
+                  <text fg={theme.text.base} flexGrow={1} wrapMode="none">
+                    {value}
+                  </text>
+                </box>
+              )}
+            </For>
+          </box>
+          <box marginTop={1} flexDirection="column">
+            <For each={report.errors}>{(line) => <text fg={theme.text.feedback.error.base}>✗ {line}</text>}</For>
+            <For each={report.warnings}>{(line) => <text fg={theme.text.feedback.warning.base}>! {line}</text>}</For>
+            <Show when={draft.ignored.length}>
+              <text fg={theme.text.feedback.warning.base}>! Not used by OpenCode, so not saved: {draft.ignored.join(", ")}</text>
+            </Show>
+            <Show when={draft.test}>
+              {(test) => <text fg={test().ok ? theme.text.feedback.success.base : theme.text.feedback.error.base}>Test: {test().message}</text>}
+            </Show>
+            <Show when={!report.errors.length && !report.warnings.length && !draft.ignored.length && !draft.test}>
+              <text fg={theme.text.feedback.success.base}>No problems found</text>
+            </Show>
+          </box>
+          <text marginTop={1} fg={theme.text.muted} wrapMode="none">
+            enter save · ctrl+t test · ctrl+o edit settings · ctrl+e rename · esc cancel
+          </text>
+        </box>
+      )
+    }
+
+    function showReview(draft: Draft, taken: Set<string>) {
+      return new Promise<ReviewAction | undefined>((resolve) => {
+        let settled = false
+        const done = (value: ReviewAction | undefined) => {
+          if (settled) return
+          settled = true
+          resolve(value)
+        }
+        context.ui.dialog.show(
+          () => <ReviewDialog draft={draft} taken={taken} onPick={done} />,
+          () => done(undefined),
+        )
+        context.ui.dialog.set({ size: "large" })
+      })
+    }
+
+    async function askName(suggested: string) {
+      return (await context.ui.dialog.prompt({ title: "Server name", description: "Letters, digits, dots, dashes and underscores", value: suggested }))?.trim() || undefined
+    }
+
+    async function startDraft(): Promise<Draft | undefined> {
+      const text = await context.ui.dialog.prompt({
+        title: "Add MCP server",
+        description: "A package name (@scope/server), a command (uvx mcp-server-fetch), a URL, or a config snippet from a README",
+      })
+      if (!text?.trim()) return undefined
+      const { candidates, error } = parseInput(text, checks().which)
+      if (error || !candidates.length) {
+        context.ui.toast.show({ message: error ?? "No MCP server found in that", variant: "error" })
+        return undefined
+      }
+      let parsed = candidates[0]
+      if (candidates.length > 1) {
+        const chosen = await context.ui.dialog.select<string>({
+          title: "Which one?",
+          options: candidates.map((item, i) => ({ value: String(i), title: item.label, description: item.name })),
+        })
+        if (chosen === undefined) return undefined
+        parsed = candidates[Number(chosen)]
+      }
+      const name = await askName(parsed.name ?? suggestName(parsed.server))
+      if (!name) return undefined
+      return { name, server: parsed.server, ignored: parsed.ignored }
+    }
+
+    async function addMcpServer() {
+      const draft = await startDraft()
+      if (!draft) return
+      while (true) {
+        const { loaded } = loadGlobal()
+        const taken = new Set(Object.keys(loaded ? serversOf(loaded.data) : {}))
+        const action = await showReview(draft, taken)
+        if (!action) return
+        if (action === "rename") {
+          draft.name = (await askName(draft.name)) ?? draft.name
+          continue
+        }
+        if (action === "edit") {
+          await runForm({
+            title: draft.name,
+            description: "Not saved yet.",
+            fields: () => serverFields(draft.server),
+            values: () => draft.server as unknown as Record<string, unknown>,
+            write: async (key, value) => {
+              setPath(draft.server as unknown as Record<string, unknown>, key, value)
+              draft.test = undefined
+              return true
+            },
+            fileName: "the draft",
+          })
+          continue
+        }
+        if (action === "test") {
+          context.ui.toast.show({ message: `Testing ${draft.name}`, variant: "info" })
+          draft.test = await testServer(draft)
+          continue
+        }
+        const report = checkDraft(draft.name, draft.server, taken)
+        if (report.errors.length) {
+          context.ui.toast.show({ message: report.errors.join("; "), variant: "error" })
+          continue
+        }
+        const saved = await saveGlobal((data) => addServer(data, draft.name, draft.server))
+        if (!saved) continue
+        context.ui.toast.show({ message: `Added ${draft.name}; OpenCode connects it when it reloads the config`, variant: "success" })
+        return
+      }
+    }
+
+    // ---- /convert-config ----
+
+    function ConvertDialog(props: { loaded: Loaded; onDone: (convert: boolean) => void }) {
+      const { loaded } = props
+      const name = path.basename(file)
+      const input = (() => {
+        try {
+          return parse(loaded.text, file)
+        } catch {
+          return {}
+        }
+      })()
+      const pending = converts(loaded)
+
+      context.keymap.layer(() => ({
+        mode: "modal",
+        commands: [{ bind: "return", title: pending ? "Convert" : "Close", group: "Convert", run: () => props.onDone(pending) }],
+      }))
+
+      const Heading = (heading: { text: string }) => (
+        <text marginTop={1} fg={theme.text.base}>
+          <b>{heading.text}</b>
+        </text>
+      )
+
+      return (
+        <box flexDirection="column" paddingLeft={2} paddingRight={2} paddingTop={1} paddingBottom={1}>
+          <box flexDirection="row">
+            <text fg={theme.text.base}>
+              <b>Convert {name} to V2</b>
+            </text>
+            <box flexGrow={1} />
+            <text fg={theme.text.muted} flexShrink={0} onMouseUp={() => context.ui.dialog.clear()}>
+              esc
+            </text>
+          </box>
+          <text fg={theme.text.muted} wrapMode="none">
+            {file}
+          </text>
+          <Show when={pending} fallback={<text marginTop={1} fg={theme.text.feedback.success.base}>{name} is already V2. Nothing to convert.</text>}>
+            <text marginTop={1} fg={theme.text.muted}>
+              Any save from /config also converts the file. What OpenCode applies does not change; it reads the V1 keys the same way.
+            </text>
+            <Show when={loaded.converted.length}>
+              <Heading text="Converted" />
+              <text fg={theme.text.base}>{loaded.converted.join(", ")}</text>
+            </Show>
+            <Show when={loaded.dropped.length}>
+              <Heading text="Not copied, because OpenCode ignores them" />
+              <For each={loaded.dropped}>
+                {(item) => (
+                  <box flexDirection="row" paddingLeft={1}>
+                    <text fg={theme.text.base} width={44} wrapMode="none">
+                      {item}
+                    </text>
+                    <text fg={theme.text.muted} flexGrow={1}>
+                      {explain(item, input)}
+                    </text>
+                  </box>
+                )}
+              </For>
+            </Show>
+          </Show>
+          <Show when={loaded.ignored.length}>
+            <Heading text="Kept as written; OpenCode ignores them" />
+            <text fg={theme.text.muted}>{loaded.ignored.join(", ")}</text>
+          </Show>
+          <text marginTop={1} fg={theme.text.muted} wrapMode="none">
+            {pending ? "enter convert, a backup is kept · esc cancel" : "enter or esc close"}
+          </text>
+        </box>
+      )
+    }
+
+    async function convertConfig() {
+      const { loaded, error } = loadGlobal()
+      if (!loaded) {
+        context.ui.toast.show({ message: error ?? "Could not read the config", variant: "error" })
+        return
+      }
+      const convert = await new Promise<boolean>((resolve) => {
+        let settled = false
+        const done = (value: boolean) => {
+          if (settled) return
+          settled = true
+          resolve(value)
+        }
+        context.ui.dialog.show(
+          () => <ConvertDialog loaded={loaded} onDone={done} />,
+          () => done(false),
+        )
+        context.ui.dialog.set({ size: "large" })
+      })
+      context.ui.dialog.clear()
+      if (convert) await saveGlobal(() => {}, loaded)
     }
 
     // Kept outside the dialog, which closes for every edit, so it reopens on the same tab and row.
@@ -1724,10 +2680,13 @@ export default Plugin.define({
             </For>
           </box>
           <Show when={current().kind === "models"}>
-            <ModelsPanel onPick={props.onPick} />
+            <ModelsPanel />
           </Show>
           <Show when={current().kind === "permissions"}>
             <PermissionsPanel onPick={props.onPick} />
+          </Show>
+          <Show when={current().kind === "mcp"}>
+            <McpPanel onPick={props.onPick} />
           </Show>
           <Show when={current().kind === "plugins"}>
             <PluginsPanel onPick={props.onPick} />
@@ -1798,18 +2757,32 @@ export default Plugin.define({
       })
     }
 
-    async function menu() {
+    /** Opens /config, on `start` when reopening after a plugin reload. */
+    async function menu(start?: Reopen) {
       if (menuOpen) return
       menuOpen = true
       try {
         await refresh()
-        setTab(0)
+        const startTab = start ? TABS.findIndex((item) => item.id === start.tab) : 0
+        setTab(Math.max(0, startTab))
         setIndex(0)
+        if (start?.tab === "plugins") setPluginIndex(start.index)
         while (true) {
+          if (disposed) return
           const action = await showConfig()
-          if (!action) return
+          if (!action || disposed) return
           if ("plugin" in action) {
             await editPlugin(action.plugin)
+            continue
+          }
+          // A changed plugin list may restart every TUI plugin, this one included. If it does, cleanup closes this
+          // dialog and the restarted instance reopens the Plugins tab from the note the write left.
+          if ("pluginAdd" in action) {
+            await addPluginEntry()
+            continue
+          }
+          if ("pluginRemove" in action) {
+            await removePluginEntry(action.pluginRemove)
             continue
           }
           if ("restore" in action) {
@@ -1820,8 +2793,11 @@ export default Plugin.define({
             await editRules(action)
             continue
           }
-          if ("model" in action) {
-            await saveGlobal(toggleModel(action.model, !readHidden().has(action.model)))
+          if ("mcp" in action) {
+            if (action.mcp === "add") await addMcpServer()
+            else if (action.mcp === "timeout") await editTimeout()
+            else if (action.mcp === "edit") await editServer(action.name)
+            else await removeMcpServer(action.name)
             continue
           }
           if (!action.reset) {
@@ -1859,7 +2835,29 @@ export default Plugin.define({
           slash: { name: "config" },
           run: () => void menu(),
         },
+        {
+          id: "opencode-config.convert",
+          title: "Convert config to V2",
+          group: "System",
+          bind: false,
+          palette: true,
+          slash: { name: "convert-config" },
+          run: () => void convertConfig(),
+        },
       ],
     }))
+
+    // Reopen where the previous instance left off, when it handed over before a plugin reload.
+    const reopen = (globalThis as Record<symbol, unknown>)[REOPEN_KEY] as Reopen | undefined
+    if (reopen) {
+      delete (globalThis as Record<symbol, unknown>)[REOPEN_KEY]
+      setTimeout(() => void menu(reopen), 0)
+    }
+
+    return () => {
+      disposed = true
+      // A dialog left open by this instance would have lost its key bindings.
+      if (menuOpen) context.ui.dialog.clear()
+    }
   },
 })

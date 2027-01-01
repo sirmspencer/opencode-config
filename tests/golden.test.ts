@@ -49,11 +49,11 @@ test("permission rules read through toV2 match OpenCode, in order", () => {
   }
 })
 
-test("MCP server names and V1 servers match OpenCode", () => {
+test("MCP server names read through toV2, and pasted V1 servers, match OpenCode", () => {
   for (const name of FIXTURES) {
     const { v1, v2 } = load(name)
     const servers = (getPath(v2, ["mcp", "servers"]) ?? {}) as Record<string, Record<string, unknown>>
-    assert.deepEqual([...serverNames(v1)].sort(), Object.keys(servers).sort(), name)
+    assert.deepEqual([...serverNames(read(v1))].sort(), Object.keys(servers).sort(), name)
     const legacy = (v1.mcp ?? {}) as Record<string, Record<string, unknown>>
     for (const [server, raw] of Object.entries(legacy)) {
       if (server === "servers") continue

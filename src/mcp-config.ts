@@ -1,41 +1,40 @@
-// MCP servers in opencode.json: reading the names in use, converting pasted snippets, checking a server before it is
-// saved, and writing it.
-//
-// V2 lists servers under `mcp.servers`. V1 listed them directly under `mcp`, which OpenCode still reads. New servers are
-// always written as V2. Pasted snippets may use the Claude Desktop / Cursor (`mcpServers`), VS Code (`servers`) or
-// OpenCode V1 and V2 formats.
+// MCP servers in V2 opencode.json (`mcp.servers`): converting pasted snippets, checking a server before it is saved,
+// and writing it. Pasted snippets may use the Claude Desktop / Cursor (`mcpServers`), VS Code (`servers`) or OpenCode
+// V1 and V2 formats.
 
 import { ConfigWriteError, getPath, setPath, type Json } from "./safe-write.ts"
+import { mcpServer } from "./v1-to-v2.ts"
 
-export type Local = {
-  type: "local"
-  command: string[]
-  cwd?: string
-  environment?: Record<string, string>
-  disabled?: boolean
+export type Timeout = { startup?: number; catalog?: number; execution?: number }
+export type OAuth = {
+  client_id?: string
+  client_secret?: string
+  scope?: string
+  callback_port?: number
+  redirect_uri?: string
+  auth_server_metadata_url?: string
 }
-export type Remote = { type: "remote"; url: string; headers?: Record<string, string>; disabled?: boolean }
+type Common = {
+  disabled?: boolean
+  codemode?: boolean
+  timeout?: Timeout
+  protocol?: "legacy" | "auto" | "2026-07-28"
+  pool?: boolean
+}
+export type Local = Common & { type: "local"; command: string[]; cwd?: string; environment?: Record<string, string> }
+export type Remote = Common & { type: "remote"; url: string; headers?: Record<string, string>; oauth?: OAuth | false; identity?: string }
 export type Server = Local | Remote
 export type Parsed = { name?: string; server: Server; ignored: string[] }
 
 const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value)
 
-/** A V1 server sits directly under `mcp`; "servers" and "timeout" are V1 server names only when shaped like one. */
-const isServerShape = (value: unknown) => isObject(value) && typeof value.type === "string"
-
-/** Names already in use, in either format. */
-export function serverNames(data: unknown): Set<string> {
-  const names = new Set<string>()
-  const mcp = getPath(data, ["mcp"])
-  if (!isObject(mcp)) return names
-  for (const [name, value] of Object.entries(mcp)) {
-    if ((name === "servers" || name === "timeout") && !isServerShape(value)) continue
-    names.add(name)
-  }
-  const servers = mcp.servers
-  if (isObject(servers) && !isServerShape(servers)) for (const name of Object.keys(servers)) names.add(name)
-  return names
+/** The servers in a V2 config. */
+export function servers(data: Json): Record<string, Server> {
+  const value = getPath(data, ["mcp", "servers"])
+  return isObject(value) ? (value as Record<string, Server>) : {}
 }
+
+export const serverNames = (data: Json) => new Set(Object.keys(servers(data)))
 
 const strings = (value: unknown): Record<string, string> | undefined => {
   if (!isObject(value)) return undefined
@@ -44,12 +43,48 @@ const strings = (value: unknown): Record<string, string> | undefined => {
 }
 
 // Keys each format uses for things this module converts. Anything else is reported as ignored.
-const KNOWN = new Set(["type", "command", "args", "env", "environment", "cwd", "url", "headers", "enabled", "disabled"])
+const OTHER_KEYS = new Set(["type", "command", "args", "env", "environment", "cwd", "url", "headers", "enabled", "disabled"])
+const OPENCODE_KEYS = new Set([
+  "type",
+  "command",
+  "cwd",
+  "environment",
+  "env",
+  "url",
+  "headers",
+  "oauth",
+  "identity",
+  "enabled",
+  "disabled",
+  "codemode",
+  "timeout",
+  "protocol",
+  "pool",
+])
+
+/** An OpenCode entry, V1 or V2. `env`, the Claude Desktop and VS Code name, is kept as `environment`. */
+function openCodeServer(raw: Json): Server {
+  const server = mcpServer(raw) as Json
+  if (typeof raw.disabled === "boolean" && server.disabled === undefined) server.disabled = raw.disabled
+  if (typeof raw.pool === "boolean") server.pool = raw.pool
+  if (server.type === "local") {
+    const environment = { ...strings(raw.env), ...strings(raw.environment) }
+    if (Object.keys(environment).length) server.environment = environment
+  } else {
+    if (typeof raw.identity === "string") server.identity = raw.identity
+    if (isObject(raw.oauth) && isObject(server.oauth) && typeof raw.oauth.auth_server_metadata_url === "string")
+      server.oauth.auth_server_metadata_url = raw.oauth.auth_server_metadata_url
+  }
+  return server as Server
+}
 
 /** One server object in any supported format, or undefined when it is neither local nor remote. */
 export function convertServer(raw: unknown): { server: Server; ignored: string[] } | undefined {
   if (!isObject(raw)) return undefined
-  const ignored = Object.keys(raw).filter((key) => !KNOWN.has(key))
+  if ((raw.type === "local" && Array.isArray(raw.command)) || (raw.type === "remote" && typeof raw.url === "string"))
+    return { server: openCodeServer(raw), ignored: Object.keys(raw).filter((key) => !OPENCODE_KEYS.has(key)) }
+
+  const ignored = Object.keys(raw).filter((key) => !OTHER_KEYS.has(key))
   const disabled = raw.disabled === true || raw.enabled === false ? true : undefined
   const type = typeof raw.type === "string" ? raw.type : undefined
   if (typeof raw.url === "string" && type !== "local" && type !== "stdio") {
@@ -68,7 +103,6 @@ export function convertServer(raw: unknown): { server: Server; ignored: string[]
   if (!command.length) return undefined
   const server: Local = { type: "local", command: [...command, ...args] }
   if (typeof raw.cwd === "string" && raw.cwd) server.cwd = raw.cwd
-  // OpenCode's V1 format named this `environment`; `env` is the Claude Desktop and VS Code name.
   const environment = { ...strings(raw.env), ...strings(raw.environment) }
   if (Object.keys(environment).length) server.environment = environment
   if (disabled) server.disabled = true
@@ -95,14 +129,63 @@ export function parseSnippet(text: string): { servers: Parsed[]; error?: string 
   const map =
     (isObject(value.mcpServers) && value.mcpServers) ||
     (isObject(value.servers) && value.servers) ||
-    (mcp && isObject(mcp.servers) && !isServerShape(mcp.servers) && mcp.servers) ||
+    (mcp && isObject(mcp.servers) && mcp.servers) ||
     mcp ||
     value
-  const servers = Object.entries(map).flatMap(([name, raw]): Parsed[] => {
+  const found = Object.entries(map).flatMap(([name, raw]): Parsed[] => {
     const converted = convertServer(raw)
     return converted ? [{ name, ...converted }] : []
   })
-  return servers.length ? { servers } : { servers, error: "No MCP servers found in the pasted text" }
+  return found.length ? { servers: found } : { servers: found, error: "No MCP servers found in the pasted text" }
+}
+
+export type Candidate = Parsed & { label: string }
+
+// An npm or PyPI package name, with an optional version: @scope/name, name, name@1.2, @scope/name@latest.
+const PACKAGE = /^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*(@[\w.^~<>=*-]+)?$/i
+
+/**
+ * What someone pasted into "Add server": a config snippet, a URL, a package name or a command line. A package name
+ * that could be npm or Python, or is also a program on PATH, gives more than one candidate to pick from.
+ */
+export function parseInput(text: string, which: (command: string) => boolean): { candidates: Candidate[]; error?: string } {
+  const trimmed = text.trim()
+  if (!trimmed) return { candidates: [], error: "Nothing was entered" }
+  if (/^[{"]/.test(trimmed)) {
+    const { servers: found, error } = parseSnippet(trimmed)
+    return { candidates: found.map((item) => ({ ...item, label: item.name ?? "Pasted server" })), error }
+  }
+  if (/^https?:\/\//i.test(trimmed) && !/\s/.test(trimmed))
+    return { candidates: [{ server: { type: "remote", url: trimmed }, ignored: [], label: trimmed }] }
+  const local = (command: string[], label: string): Candidate => ({ server: { type: "local", command }, ignored: [], label })
+  if (PACKAGE.test(trimmed)) {
+    const candidates = [local(["npx", "-y", trimmed], `npx -y ${trimmed} (npm package)`)]
+    if (!trimmed.startsWith("@")) {
+      candidates.push(local(["uvx", trimmed], `uvx ${trimmed} (Python package)`))
+      if (which(trimmed)) candidates.unshift(local([trimmed], `${trimmed} (program on PATH)`))
+    }
+    return { candidates }
+  }
+  const command = splitCommand(trimmed)
+  return { candidates: [local(command, commandLine(command))] }
+}
+
+const commandLine = (parts: string[]) => parts.map((part) => (/\s/.test(part) ? `"${part}"` : part)).join(" ")
+
+/** A name from the package or host, as a starting point. */
+export function suggestName(server: Server) {
+  if (server.type === "remote") {
+    try {
+      const parts = new URL(server.url).hostname.split(".").filter((part) => part !== "www" && part !== "mcp" && part !== "api")
+      return parts[0] ?? ""
+    } catch {
+      return ""
+    }
+  }
+  const runners = new Set(["npx", "uvx", "bunx", "pnpx", "node", "python", "python3", "docker", "run", "dlx", "pnpm", "bun", "yarn"])
+  const target = server.command.find((part) => !part.startsWith("-") && !runners.has(part)) ?? server.command[0] ?? ""
+  const base = target.replace(/(.)@[^/@]*$/, "$1").split("/").pop() ?? ""
+  return base.replace(/^(mcp-server-|server-|mcp-)/, "").replace(/(-mcp-server|-server|-mcp)$/, "")
 }
 
 /** Splits a command line on spaces, keeping quoted parts together. */
@@ -152,7 +235,6 @@ function checkValues(kind: string, values: Record<string, string> | undefined, c
 export function checkServer(name: string, server: Server, names: Set<string>, checks: Checks): Report {
   const report: Report = { errors: [], warnings: [] }
   if (!/^[A-Za-z0-9_.-]+$/.test(name)) report.errors.push("Name may only use letters, digits, dots, dashes and underscores")
-  else if (name === "servers" || name === "timeout") report.errors.push(`"${name}" is reserved`)
   else if (names.has(name)) report.errors.push(`A server named ${name} already exists`)
 
   if (server.type === "local") {
@@ -189,11 +271,19 @@ export function resolveEnv(server: Server, env: Record<string, string | undefine
     : { ...server, ...(server.headers ? { headers: resolve(server.headers) } : {}) }
 }
 
-/** Adds a server as V2 under `mcp.servers`. */
+/** Adds a server under `mcp.servers`. */
 export function addServer(data: Json, name: string, server: Server) {
   if (serverNames(data).has(name)) throw new ConfigWriteError(`A server named ${name} already exists`)
-  const servers = getPath(data, ["mcp", "servers"])
-  if (servers !== undefined && (!isObject(servers) || isServerShape(servers)))
-    throw new ConfigWriteError('"mcp.servers" is a V1 server named "servers"; rename it before adding servers')
   setPath(data, ["mcp", "servers", name], server)
+}
+
+/** Sets one value in a server, refusing when the server is gone or changed type since the form was opened. */
+export function setServerValue(data: Json, name: string, type: Server["type"], key: string[], value: unknown) {
+  const server = servers(data)[name]
+  if (!isObject(server) || server.type !== type) throw new ConfigWriteError(`${name} changed in the file; reopen it and try again`)
+  setPath(data, ["mcp", "servers", name, ...key], value)
+}
+
+export function removeServer(data: Json, name: string) {
+  setPath(data, ["mcp", "servers", name], undefined)
 }

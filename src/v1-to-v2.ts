@@ -158,7 +158,8 @@ function command(raw: Json): Json {
   })
 }
 
-function mcpServer(raw: Json): Json {
+/** One OpenCode server entry, V1 or V2, as V2. V2-only keys are left to the caller. */
+export function mcpServer(raw: Json): Json {
   const disabled = typeof raw.enabled === "boolean" ? !raw.enabled : undefined
   const timeout = typeof raw.timeout === "number" ? { startup: raw.timeout, catalog: raw.timeout, execution: raw.timeout } : raw.timeout
   if (raw.type === "local")
