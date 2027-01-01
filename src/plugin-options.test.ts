@@ -1,3 +1,5 @@
+import path from "node:path"
+import os from "node:os"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { entryFor, inferFields, packageName, parseNumber, pluginEntries, readRegistry, setPluginOption } from "./plugin-options.ts"
@@ -132,4 +134,10 @@ test("keeps a named parent when its last option is cleared", () => {
   const data: Record<string, unknown> = { plugins: [{ package: "p", options: { models: { "a/*": { total: { stop: 5 } } } } }] }
   setPluginOption(data, 0, "p", ["models", "a/*", "total", "stop"], undefined, ["models", "a/*"])
   assert.deepEqual(data.plugins, [{ package: "p", options: { models: { "a/*": {} } } }])
+})
+
+test("reads ~ paths as local plugins", () => {
+  const [entry] = pluginEntries({ plugins: ["~/code/opencode-example"] }, "/config")
+  assert.equal(entry.local, path.join(os.homedir(), "code", "opencode-example"))
+  assert.equal(entry.name, "opencode-example")
 })

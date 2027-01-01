@@ -11,6 +11,7 @@
 // The module URL ties a description to its cli.json entry: a local entry contains the file, and a package entry
 // appears in the path as node_modules/<name>/.
 
+import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { ConfigWriteError, getPath, setPath, type Json } from "./safe-write.ts"
@@ -62,9 +63,10 @@ export function packageName(spec: string) {
   return at === -1 ? spec : spec.slice(0, at)
 }
 
-/** Local specs follow OpenCode: file URLs, ./ and ../ paths relative to cli.json, and absolute paths. */
+/** Local specs follow OpenCode: file URLs, ./ and ../ paths relative to cli.json, ~ paths, and absolute paths. */
 function localPath(spec: string, dir: string) {
   if (spec.startsWith("file://")) return fileURLToPath(spec)
+  if (spec === "~" || spec.startsWith("~/")) return path.join(os.homedir(), spec.slice(1))
   if (spec.startsWith("./") || spec.startsWith("../") || path.isAbsolute(spec)) return path.resolve(dir, spec)
   return undefined
 }

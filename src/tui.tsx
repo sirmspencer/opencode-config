@@ -10,6 +10,7 @@ import { parseBuffer, parseCount, readSetting, SETTINGS, writeSetting } from "./
 import {
   entryFor,
   inferFields,
+  packageName,
   parseNumber,
   pluginEntries,
   readRegistry,
@@ -44,7 +45,11 @@ import {
   addPlugin,
   findPlugin,
   inspectLocal,
+  inStyle,
+  localParts,
+  localPath,
   parseNpmView,
+  pathStyle,
   partsFromManifest,
   removePlugin,
   specKind,
@@ -1466,6 +1471,8 @@ export default Plugin.define({
     function OptionsDialog(props: {
       title: string
       description?: string
+      /** Label and value rows shown above the options, such as where a plugin comes from. */
+      info?: [string, string][]
       empty?: string
       fields: FormField[]
       values: Record<string, unknown>
@@ -1505,6 +1512,22 @@ export default Plugin.define({
           <For each={props.description ? props.description.split("\n") : []}>
             {(line) => <text fg={theme.text.muted}>{line}</text>}
           </For>
+          <Show when={props.info?.length}>
+            <box marginTop={1} flexDirection="column">
+              <For each={props.info}>
+                {([label, value]) => (
+                  <box flexDirection="row" paddingLeft={1}>
+                    <text fg={theme.text.muted} width={12} wrapMode="none">
+                      {label}
+                    </text>
+                    <text fg={theme.text.base} flexGrow={1} wrapMode="none">
+                      {value}
+                    </text>
+                  </box>
+                )}
+              </For>
+            </box>
+          </Show>
           <box marginTop={1} flexDirection="column">
             <Show when={props.fields.length} fallback={<text fg={theme.text.muted}>{props.empty ?? "No options are set or registered for this plugin."}</text>}>
               <For each={props.fields}>
@@ -1609,6 +1632,44 @@ export default Plugin.define({
       return saved
     }
 
+    /** Where a plugin entry comes from, for the top of its form. */
+    function pluginInfo(entry: Listed, which: "cli" | "server", registered: boolean): [string, string][] {
+      const rows: [string, string][] = []
+      if (entry.spec.startsWith("-")) {
+        rows.push(["Effect", `turns off ${entry.spec.slice(1)}`], ["Written as", entry.spec])
+      } else {
+        const kind = specKind(entry.spec)
+        if (kind === "local") {
+          const dir = localPath(entry.spec, path.dirname(which === "cli" ? cliFile : file))
+          const found = existsSync(dir)
+          rows.push(["Source", `local folder ${dir}${found ? "" : " (not found)"}`])
+          if (entry.spec !== dir) rows.push(["Written as", entry.spec])
+          if (found) {
+            try {
+              const manifest = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"))
+              if (typeof manifest.version === "string") rows.push(["Version", manifest.version])
+            } catch {
+              // No readable package.json; parts below come from file names.
+            }
+            try {
+              const parts = localParts(dir)
+              rows.push(["Parts", [parts.server && "server", parts.tui && "TUI", parts.gui && "GUI"].filter(Boolean).join(", ") || "none found"])
+            } catch {
+              // An unreadable folder shows no parts.
+            }
+          }
+        } else if (kind === "git") rows.push(["Source", `Git repository ${entry.spec}`])
+        else {
+          const name = packageName(entry.spec)
+          rows.push(["Source", `npm package ${name}`])
+          rows.push(["Version", entry.spec.length > name.length ? entry.spec.slice(name.length + 1) : "latest (not pinned)"])
+        }
+      }
+      rows.push(["Listed in", which === "cli" ? cliFile : file])
+      rows.push(["Settings", registered ? "described by the plugin" : "not described by the plugin"])
+      return rows
+    }
+
     /** Returns true when the plugin was removed. */
     async function editPlugin(target: PluginTarget): Promise<boolean> {
       let index = 0
@@ -1623,6 +1684,7 @@ export default Plugin.define({
         const remove: ActionField = { type: "action", key: [], label: "Remove plugin", description: "asks first; a backup is kept", run: () => removePluginEntry(target) }
         const action = await showOptions({
           title: descriptor?.title ?? entry.name,
+          info: pluginInfo(entry, target.file, Boolean(descriptor)),
           description: [
             fields.length ? `Read from ${where}. Settings can be updated here.` : `Read from ${where}.`,
             descriptor?.description,
@@ -1948,7 +2010,8 @@ export default Plugin.define({
       }
       const error = into ? (into === "cli" ? cli.error : server.error) : undefined
       if (error) errors.push(error)
-      return { errors, warnings, replaces }
+      const written = into ? inStyle(draft.spec, pathStyle(files[into]), path.dirname(file)) : draft.spec
+      return { errors, warnings, replaces, written }
     }
 
     function PluginReview(props: { draft: PluginDraft; onPick: (save: boolean) => void }) {
@@ -1957,7 +2020,7 @@ export default Plugin.define({
       const parts = draft.parts
       const found = parts ? [parts.server && "server", parts.tui && "TUI", parts.gui && "GUI"].filter(Boolean).join(", ") || "none" : "not inspected"
       const lines: [string, string][] = [
-        ["Plugin", draft.spec],
+        ["Plugin", checks.written],
         ["Source", draft.kind === "npm" ? "npm package" : draft.kind === "git" ? "Git repository" : "local folder"],
         ["Parts", found],
         ["Saved in", draft.target ? (draft.target === "tui" ? "cli.json" : path.basename(file)) : "nowhere; see below"],
@@ -2037,7 +2100,10 @@ export default Plugin.define({
         return false
       }
       const where = draft.target === "tui" ? "cli" : "server"
-      const saved = await writePluginList({ index: -1, spec: draft.spec, file: where }, (data) => addPlugin(data, draft.spec, path.dirname(file)), pluginIndex())
+      const dir = path.dirname(file)
+      // A local folder is written the way the file's other local entries are.
+      const add = (data: Record<string, unknown>) => addPlugin(data, inStyle(draft.spec, pathStyle(data), dir), dir)
+      const saved = await writePluginList({ index: -1, spec: draft.spec, file: where }, add, pluginIndex())
       return saved
     }
 

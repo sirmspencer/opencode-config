@@ -9,7 +9,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { packageName } from "./plugin-options.ts"
 import { ConfigWriteError, getPath, type Json } from "./safe-write.ts"
 
@@ -139,6 +139,45 @@ export function findPlugin(data: Json, spec: string, dir: string): { index: numb
   const name = packageName(spec)
   const index = specs.findIndex((item) => item !== undefined && specKind(item) === "npm" && packageName(item) === name)
   return index >= 0 ? { index, spec: specs[index] as string, same: false } : undefined
+}
+
+export type PathStyle = "home" | "absolute" | "relative" | "url"
+
+const styleOf = (spec: string): PathStyle =>
+  spec.startsWith("file://") ? "url" : spec === "~" || spec.startsWith("~/") ? "home" : path.isAbsolute(spec) ? "absolute" : "relative"
+
+/** How the local entries in a `plugins` list are written, by majority; undefined when there are none. */
+export function pathStyle(data: Json): PathStyle | undefined {
+  const list = getPath(data, ["plugins"])
+  if (!Array.isArray(list)) return undefined
+  const counts = new Map<PathStyle, number>()
+  for (const item of list) {
+    const spec = typeof item === "string" ? item : isObject(item) && typeof item.package === "string" ? item.package : undefined
+    if (spec && specKind(spec) === "local") counts.set(styleOf(spec), (counts.get(styleOf(spec)) ?? 0) + 1)
+  }
+  return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0]
+}
+
+/**
+ * A local spec rewritten in `style`, so a new entry matches the others. `dir` is the config's folder, which relative
+ * entries resolve from. A home path is only used for folders under the home directory.
+ */
+export function inStyle(spec: string, style: PathStyle | undefined, dir: string): string {
+  if (!style || specKind(spec) !== "local") return spec
+  const full = localPath(spec, dir)
+  const home = os.homedir()
+  switch (style) {
+    case "home":
+      return full === home ? "~" : full.startsWith(home + path.sep) ? `~/${path.relative(home, full).split(path.sep).join("/")}` : full
+    case "absolute":
+      return full
+    case "url":
+      return pathToFileURL(full).href
+    case "relative": {
+      const relative = path.relative(dir, full).split(path.sep).join("/")
+      return relative.startsWith("..") ? relative : `./${relative}`
+    }
+  }
 }
 
 /** Adds `spec` to `plugins`. Another version of the same npm package is replaced, keeping its options, as OpenCode does. */

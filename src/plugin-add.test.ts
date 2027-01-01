@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
-import { addPlugin, findPlugin, inspectLocal, parseNpmView, partsFromManifest, removePlugin, specKind, targetOf } from "./plugin-add.ts"
+import { addPlugin, findPlugin, inspectLocal, inStyle, parseNpmView, partsFromManifest, pathStyle, removePlugin, specKind, targetOf } from "./plugin-add.ts"
 import { ConfigWriteError } from "./safe-write.ts"
 
 test("tells local, Git and npm specs apart", () => {
@@ -83,4 +83,20 @@ test("finds a local plugin however its path is written", () => {
   assert.deepEqual(findPlugin(data, "file:///config/near", "/config"), { index: 1, spec: "./near", same: true })
   assert.equal(findPlugin(data, "~/code/other", "/config"), undefined)
   assert.throws(() => addPlugin(data, "~/code/plugin", "/config"), ConfigWriteError)
+})
+
+test("writes a new local plugin the way the other local entries are written", () => {
+  const home = os.homedir()
+  const absolute = path.join(home, "code", "one")
+  assert.equal(pathStyle({ plugins: [absolute, { package: path.join(home, "code", "two") }, "~/code/three", "npm-package"] }), "absolute")
+  assert.equal(pathStyle({ plugins: ["~/a", "~/b"] }), "home")
+  assert.equal(pathStyle({ plugins: ["npm-package"] }), undefined)
+
+  assert.equal(inStyle("~/code/new", "absolute", "/config"), path.join(home, "code", "new"))
+  assert.equal(inStyle(path.join(home, "code", "new"), "home", "/config"), "~/code/new")
+  assert.equal(inStyle("/elsewhere/new", "home", "/config"), "/elsewhere/new")
+  assert.equal(inStyle("/config/plugins/new", "relative", "/config"), "./plugins/new")
+  assert.equal(inStyle("/config/plugins/new", "url", "/config"), "file:///config/plugins/new")
+  assert.equal(inStyle("~/code/new", undefined, "/config"), "~/code/new")
+  assert.equal(inStyle("npm-package", "absolute", "/config"), "npm-package")
 })
